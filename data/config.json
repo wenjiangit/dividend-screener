@@ -1,0 +1,7 @@
+{
+  "email": "824636515@qq.com",
+  "smtp_host": "smtp.qq.com",
+  "smtp_port": 587,
+  "smtp_password": "",
+  "note": "smtp_password 填写 QQ邮箱授权码（非登录密码）。获取方式: QQ邮箱 → 设置 → 账户 → POP3/SMTP服务 → 生成授权码"
+}

@@ -1,0 +1,26 @@
+[
+  {
+    "code": "sh600011",
+    "name": "华能国际",
+    "current_dividend_yield": 0.0556,
+    "avg_dividend_yield_3y": 0.0480,
+    "current_price": 7.19,
+    "ma60": 7.3358,
+    "ma120": 7.0523,
+    "rsi_14": 48.0,
+    "is_holding": false,
+    "roe_declined_two_quarters": false
+  },
+  {
+    "code": "sh601919",
+    "name": "中远海控",
+    "current_dividend_yield": 0.022,
+    "avg_dividend_yield_3y": 0.0800,
+    "current_price": 15.63,
+    "ma60": 14.1353,
+    "ma120": 14.3686,
+    "rsi_14": 76.94,
+    "is_holding": true,
+    "roe_declined_two_quarters": false
+  }
+]

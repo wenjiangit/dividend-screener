@@ -1,0 +1,38 @@
+[
+  {
+    "code": "sh600036",
+    "name": "招商银行",
+    "current_dividend_yield": 0.052,
+    "avg_dividend_yield_3y": 0.045,
+    "current_price": 34.5,
+    "ma60": 36.0,
+    "ma120": 34.0,
+    "rsi_14": 38.0,
+    "is_holding": false,
+    "roe_declined_two_quarters": false
+  },
+  {
+    "code": "sh601288",
+    "name": "农业银行",
+    "current_dividend_yield": 0.048,
+    "avg_dividend_yield_3y": 0.046,
+    "current_price": 3.6,
+    "ma60": 3.5,
+    "ma120": 3.3,
+    "rsi_14": 62.0,
+    "is_holding": true,
+    "roe_declined_two_quarters": false
+  },
+  {
+    "code": "sh601398",
+    "name": "工商银行",
+    "current_dividend_yield": 0.022,
+    "avg_dividend_yield_3y": 0.040,
+    "current_price": 5.2,
+    "ma60": 5.0,
+    "ma120": 4.8,
+    "rsi_14": 45.0,
+    "is_holding": true,
+    "roe_declined_two_quarters": false
+  }
+]

@@ -1,0 +1,9 @@
+{
+  "holdings": [
+    {"code": "sh600809", "name": "山西汾酒", "buy_price": 127.24, "buy_date": "2026-08-02", "halved": false},
+    {"code": "sh600600", "name": "青岛啤酒", "buy_price": 56.00, "buy_date": "2026-08-02", "halved": false},
+    {"code": "sz002736", "name": "国信证券", "buy_price": 10.32, "buy_date": "2026-08-02", "halved": false},
+    {"code": "sh601766", "name": "中国中车", "buy_price": 6.16, "buy_date": "2026-08-02", "halved": false}
+  ],
+  "note": "纸面跟踪持仓。halved=true 表示已卖出一半锁利"
+}

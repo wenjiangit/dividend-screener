@@ -1,0 +1,5 @@
+# 数据文件和缓存
+data/backtest/
+__pycache__/
+.pytest_cache/
+.DS_Store

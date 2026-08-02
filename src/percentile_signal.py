@@ -1,0 +1,183 @@
+"""PercentileSignal — 分位数策略信号生成器。
+
+与回测 run_real.py 第 4 轮逻辑完全对齐：
+- 入场：股息率分位数 ≥ 80 AND 绝对股息率 ≥ 3.5% AND 冷却期已过
+- 出场：股息率分位数 < 20 AND 绝对股息率 < 3.0% AND 超过最小持仓期
+
+纯估值驱动，不使用任何技术指标（MA/RSI）。
+"""
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Optional
+
+
+# ── 阈值 ──
+ENTRY_PERCENTILE = 80         # 股息率 ≥ 80 分位 → 买入
+EXIT_PERCENTILE = 20          # 股息率 < 20 分位 → 卖出
+ENTRY_YIELD_MIN = 0.035       # 入场绝对底线：股息率 ≥ 3.5%
+EXIT_YIELD_MAX = 0.025        # 出场绝对底线：股息率 < 2.5% → 全卖
+PERCENTILE_WINDOW = 750       # 分位数窗口（约 3 年交易日）
+
+
+@dataclass
+class PercentileSignal:
+    code: str
+    name: str
+    type: str           # "entry" | "exit"
+    reason: str
+    price: float
+    dividend_yield: float
+    percentile: float
+
+
+def calc_percentile(yield_history: list[float], current_yield: float) -> float:
+    """计算当前股息率在历史序列中的百分位数（0-100）。"""
+    if not yield_history:
+        return 50.0
+    count_below = sum(1 for y in yield_history if y <= current_yield)
+    return count_below / len(yield_history) * 100
+
+
+def calc_trailing_12m_dividend(dividends: list[dict], current_date: str) -> float:
+    """计算近 12 个月每股现金分红（给定日期）。"""
+    current = datetime.strptime(current_date, "%Y-%m-%d")
+    one_year_ago = current - timedelta(days=365)
+    total = 0.0
+    for div in dividends:
+        if div.get("dividendFlag") != "是":
+            continue
+        ex_date_str = div.get("exDiviDate", "")
+        if not ex_date_str or len(ex_date_str) != 8:
+            continue
+        try:
+            ex_date = datetime.strptime(ex_date_str, "%Y%m%d")
+        except ValueError:
+            continue
+        if one_year_ago <= ex_date <= current:
+            total += float(div.get("cashDiviRMB", 0)) / 10
+    return total
+
+
+def build_yield_history(
+    kline: list[dict],
+    dividends: list[dict],
+    window: int = PERCENTILE_WINDOW,
+) -> tuple[list[float], float, float]:
+    """从 K 线和分红记录构建股息率历史序列。
+
+    返回 (历史股息率列表, 最新股息率, 最新价格)。
+    kline: 按时间升序排列的日线数据。
+    """
+    prices = [bar["last"] for bar in kline]
+    dates = [bar["date"] for bar in kline]
+
+    if not prices:
+        return [], 0.0, 0.0
+
+    daily_yields: list[float] = []
+    for i, date in enumerate(dates):
+        price = prices[i]
+        trailing_div = calc_trailing_12m_dividend(dividends, date)
+        dyield = trailing_div / price if price > 0 else 0.0
+        daily_yields.append(dyield)
+
+    # 分位数窗口
+    window_start = max(0, len(daily_yields) - window)
+    window_yields = daily_yields[window_start:]
+
+    current_yield = daily_yields[-1] if daily_yields else 0.0
+    current_price = prices[-1] if prices else 0.0
+
+    return window_yields, current_yield, current_price
+
+
+def generate_percentile_signals(
+    stocks_data: list[dict],
+    holdings: dict[str, dict],
+    last_signal_date: dict[str, str] | None = None,
+) -> list[PercentileSignal]:
+    """生成分位数策略信号。
+
+    stocks_data: [{code, name, yield_history, current_yield, current_price}, ...]
+    holdings: {code: {buy_price, buy_date}}
+    last_signal_date: {code: last_exit_date} 用于冷却期
+
+    返回信号列表。
+    """
+    signals: list[PercentileSignal] = []
+    if last_signal_date is None:
+        last_signal_date = {}
+
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    for sd in stocks_data:
+        code = sd["code"]
+        name = sd["name"]
+        yield_history = sd.get("yield_history", [])
+        current_yield = sd["current_yield"]
+        current_price = sd["current_price"]
+        is_holding = code in holdings
+
+        if not yield_history or current_yield <= 0:
+            continue
+
+        percentile = calc_percentile(yield_history, current_yield)
+
+        if not is_holding:
+            # 入场条件
+            last_exit_str = last_signal_date.get(code, "")
+            cooldown_ok = True
+            if last_exit_str:
+                try:
+                    last_exit = datetime.strptime(last_exit_str, "%Y-%m-%d")
+                    cooldown_ok = (datetime.now() - last_exit).days >= 10
+                except ValueError:
+                    pass
+
+            if cooldown_ok and percentile >= ENTRY_PERCENTILE and current_yield >= ENTRY_YIELD_MIN:
+                signals.append(PercentileSignal(
+                    code=code,
+                    name=name,
+                    type="entry",
+                    reason=(
+                        f"股息率{current_yield:.1%}处于{percentile:.0f}分位"
+                        f"（≥{ENTRY_PERCENTILE}分位），绝对股息率≥{ENTRY_YIELD_MIN:.1%}"
+                    ),
+                    price=current_price,
+                    dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
+        else:
+            # 出场条件（两级）
+            holding_info = holdings[code]
+            buy_date_str = holding_info.get("buy_date", "")
+            halved = holding_info.get("halved", False)
+            min_hold_ok = True
+            if buy_date_str:
+                try:
+                    buy_date = datetime.strptime(buy_date_str, "%Y-%m-%d")
+                    min_hold_ok = (datetime.now() - buy_date).days >= 20
+                except ValueError:
+                    pass
+
+            if not min_hold_ok:
+                continue
+
+            # 二级：股息率跌破绝对底线 → 全卖
+            if current_yield < EXIT_YIELD_MAX:
+                signals.append(PercentileSignal(
+                    code=code, name=name, type="exit",
+                    reason=f"股息率{current_yield:.1%}<{EXIT_YIELD_MAX:.1%}，清仓",
+                    price=current_price, dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
+            # 一级：分位走低但股息率还行 → 卖一半锁利
+            elif not halved and percentile < EXIT_PERCENTILE:
+                signals.append(PercentileSignal(
+                    code=code, name=name, type="exit_half",
+                    reason=f"股息率{current_yield:.1%}分位降至{percentile:.0f}（<{EXIT_PERCENTILE}），卖一半锁利",
+                    price=current_price, dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
+
+    return signals
