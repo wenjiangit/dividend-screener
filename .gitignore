@@ -3,3 +3,9 @@ data/backtest/
 __pycache__/
 .pytest_cache/
 .DS_Store
+
+# 生成文件
+dashboard.html
+
+# 运行时日志
+data/signal_tracking.jsonl

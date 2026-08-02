@@ -15,11 +15,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data_pipeline import build_stock_data, fetch_batch_quotes, fetch_industries, _run_westock
+from src.data_pipeline import build_stock_data, fetch_batch_quotes, fetch_industries, fetch_batch_dividends, _run_westock
 from src.screener import screen
 from src.ranker import rank, RankedStock
 
 DATA_DIR = Path(__file__).parent.parent / "data"
+
+# ── 行业相关性组约束 ──
+# 同一组内的行业在利率/宏观因子上高度相关，需限制总占比
+# 在当前 Top 20 池子中：金融组 ≤ 5，能源资源组 ≤ 4
+GROUP_CONSTRAINTS = {
+    "金融": ({"银行", "非银金融", "房地产"}, 5),
+    "能源资源": ({"石油石化", "煤炭", "有色金属"}, 4),
+}
 
 
 def discover_candidates() -> list[dict]:
@@ -119,14 +127,19 @@ def main():
     for ind, cnt in sorted(ind_counts.items(), key=lambda x: -x[1]):
         print(f"    {ind}: {cnt} 只")
 
-    print(f"\n🔢 多维评分排序，取 Top 20（单行业 ≤ 4）...")
-    ranked = rank(pool, top_n=20, industries=industries, max_per_industry=4)
-    print(f"\n{'排名':<4} {'股票':<12} {'行业':<10} {'得分':>5} {'股息率':>6} {'ROE':>6} {'分红率':>6}")
+    # 获取分红数据（用于 DGR 维度）
+    print(f"\n📡 获取分红历史...")
+    div_data = fetch_batch_dividends(pool_codes, years=10, max_workers=3)
+
+    print(f"\n🔢 多维评分排序（8维含DGR），取 Top 20（单行业 ≤ 4，行业组约束）...")
+    ranked = rank(pool, top_n=20, industries=industries, max_per_industry=4,
+                  dividends=div_data, group_constraints=GROUP_CONSTRAINTS)
+    print(f"\n{'排名':<4} {'股票':<12} {'行业':<10} {'得分':>5} {'股息率':>6} {'ROE':>6} {'DGR':>6}")
     print("-" * 60)
     for i, r in enumerate(ranked, 1):
         ind = industries.get(r.code, "其他")
         print(f"  {i:<3} {r.name:<10} {ind:<10} {r.total_score:>4.2f} {r.dividend_yield:>5.1%} "
-              f"{r.roe:>5.1%} {r.payout_ratio:>5.1%}")
+              f"{r.roe:>5.1%} {r.dps_cagr:>+5.1%}")
 
     # 输出通过但未进 Top 20 的
     top_codes = {r.code for r in ranked}
@@ -160,7 +173,7 @@ def main():
         for reason, count in sorted(fail_stats.items(), key=lambda x: -x[1]):
             print(f"  {reason}: {count} 只")
 
-    # 5. 保存（Top 20）
+    # 5. 保存（Top 20，含 DGR 字段）
     pool_data = [
         {
             "code": r.code,
@@ -170,6 +183,8 @@ def main():
             "payout_ratio": r.payout_ratio,
             "debt_ratio": r.debt_ratio,
             "total_score": round(r.total_score, 3),
+            "dps_cagr": round(r.dps_cagr, 4),
+            "score_dgr": round(r.score_dgr, 3),
         }
         for r in ranked
     ]

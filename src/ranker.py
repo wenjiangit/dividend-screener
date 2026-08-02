@@ -1,10 +1,11 @@
 """Ranker — 标的池排序器。
 
-按多维指标综合评分，含护城河评估 + 绝对股息率加成。
-选出 Top N 只兼具「便宜」+「优质」+「持久」的红利股。
+按多维指标综合评分，含护城河评估 + 绝对股息率加成 + DGR 分红增长率。
+选出 Top N 只兼具「便宜」+「优质」+「持久」+「成长」的红利股。
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from src.screener import StockData
+from src.percentile_signal import calc_dps_cagr
 
 
 # ── 护城河评分（1=弱, 2=中, 3=强）──
@@ -52,8 +53,11 @@ class RankedStock:
     score_stability: float = 0.0             # 分红年限
     score_payout: float = 0.0                # 分红率合理性
     score_cashflow: float = 0.0              # 现金流质量
+    score_dgr: float = 0.0                   # 分红增长率（DGR）
 
     total_score: float = 0.0
+
+    dps_cagr: float = 0.0                    # DPS 年化复合增长率
 
 
 def _percentile_rank(values: list[float], val: float) -> float:
@@ -93,21 +97,38 @@ def _moat_score(code: str) -> float:
     return raw / 3.0  # 归一化到 0-1
 
 
+def _dgr_score(dps_cagr: float) -> float:
+    """DGR 得分：分红增长率越高越好。
+
+    映射: ≤0%→0, 5%→0.5, ≥10%→1.0
+    """
+    if dps_cagr <= 0:
+        return 0.0
+    return min(1.0, dps_cagr / 0.10)
+
+
 def rank(stocks: list[StockData], top_n: int = 20, *,
          industries: dict[str, str] | None = None,
-         max_per_industry: int = 4) -> list[RankedStock]:
-    """多维评分排序，返回 Top N，含行业分散约束。
+         max_per_industry: int = 4,
+         dividends: dict[str, list[dict]] | None = None,
+         group_constraints: dict[str, tuple[set[str], int]] | None = None,
+         ) -> list[RankedStock]:
+    """多维评分排序，返回 Top N，含行业分散 + 行业组相关性约束。
 
-    评分维度与权重：
-      护城河 (20%): 定性评估企业持久竞争优势
-      股息率-相对 (15%): 在池中的百分位——"比自己历史便宜多少"
-      股息率-绝对 (10%): 绝对股息率，≥4% 开始加分——"现金回报够不够高"
-      质量 (20%): ROE 在池中的百分位
-      稳定性 (15%): 连续分红年限 / 15
-      分红合理性 (10%): 分红率 30-60% 最优
-      现金流 (10%): 经营现金流/净利润在池中的百分位
+    评分维度与权重（8 维）：
+      护城河 (18%): 定性评估企业持久竞争优势
+      ROE (18%): 在池中的百分位排名
+      股息率-相对 (12%): 在池中的百分位——"比自己历史便宜多少"
+      股息率-绝对 (10%): 绝对股息率，≥4% 开始加分
+      分红稳定性 (12%): 连续分红年限 / 15
+      分红率合理性 (10%): 30-60% 区间最优
+      现金流 (10%): 经营现金流/净利润的百分位
+      分红增长率 (10%): DPS CAGR，≥10% 满分
 
     行业分散: 每个行业最多 max_per_industry 只（默认 4）。
+
+    行业组约束: group_constraints = {"金融": ({"银行","非银金融"}, 5), ...}
+    组内所有行业合计不超过上限。
     """
     if not stocks:
         return []
@@ -126,14 +147,20 @@ def rank(stocks: list[StockData], top_n: int = 20, *,
         score_payout = _payout_score(s.payout_ratio)
         score_cashflow = _percentile_rank(cf_vals, s.operating_cashflow_to_profit)
 
+        # DGR
+        div_list = dividends.get(s.code, []) if dividends else []
+        dps_cagr = calc_dps_cagr(div_list) if div_list else 0.0
+        score_dgr = _dgr_score(dps_cagr)
+
         total = (
-            0.20 * score_moat
-            + 0.15 * score_dy_relative
+            0.18 * score_moat
+            + 0.18 * score_quality
+            + 0.12 * score_dy_relative
             + 0.10 * score_dy_absolute
-            + 0.20 * score_quality
-            + 0.15 * score_stability
+            + 0.12 * score_stability
             + 0.10 * score_payout
             + 0.10 * score_cashflow
+            + 0.10 * score_dgr
         )
 
         ranked_all.append(RankedStock(
@@ -150,22 +177,55 @@ def rank(stocks: list[StockData], top_n: int = 20, *,
             score_stability=score_stability,
             score_payout=score_payout,
             score_cashflow=score_cashflow,
+            score_dgr=score_dgr,
             total_score=total,
+            dps_cagr=dps_cagr,
         ))
 
     ranked_all.sort(key=lambda r: r.total_score, reverse=True)
 
-    if industries and max_per_industry > 0:
+    if (industries and max_per_industry > 0) or group_constraints:
         selected = []
         industry_counts: dict[str, int] = {}
+        group_counts: dict[str, int] = {}
+
+        # 初始化组计数器
+        if group_constraints:
+            for group_name in group_constraints:
+                group_counts[group_name] = 0
+
         for r in ranked_all:
-            ind = industries.get(r.code, "其他")
+            code = r.code
+            ind = industries.get(code, "其他") if industries else "其他"
+
+            # 检查单行业上限
             count = industry_counts.get(ind, 0)
-            if count < max_per_industry:
-                selected.append(r)
-                industry_counts[ind] = count + 1
+            if count >= max_per_industry:
+                continue
+
+            # 检查组上限
+            blocked_by_group = False
+            if group_constraints:
+                for group_name, (group_industries, cap) in group_constraints.items():
+                    if ind in group_industries:
+                        if group_counts[group_name] >= cap:
+                            blocked_by_group = True
+                            break
+
+            if blocked_by_group:
+                continue
+
+            selected.append(r)
+            industry_counts[ind] = count + 1
+
+            if group_constraints:
+                for group_name, (group_industries, _) in group_constraints.items():
+                    if ind in group_industries:
+                        group_counts[group_name] += 1
+
             if len(selected) >= top_n:
                 break
+
         return selected
 
     return ranked_all[:top_n]

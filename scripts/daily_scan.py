@@ -20,10 +20,14 @@ from src.percentile_signal import (
     generate_percentile_signals,
     build_yield_history,
     calc_percentile,
+    get_thresholds,
     ENTRY_PERCENTILE,
     EXIT_PERCENTILE,
-    ENTRY_YIELD_MIN,
-    EXIT_YIELD_MAX,
+)
+from src.health_check import (
+    detect_borrow_to_pay,
+    detect_one_time_special_dividend,
+    detect_payout_deterioration,
 )
 from src.notifier import format_signals, send_notification
 
@@ -199,13 +203,65 @@ def run_daily_scan(send_email: bool = False):
                 if code not in last_signal_date or date > last_signal_date[code]:
                     last_signal_date[code] = date
 
+    # 4b. 利率联动阈值（TODO: 从外部数据源获取十年期国债收益率）
+    risk_free_rate = None  # None = 使用默认硬编码阈值 3.5%/2.5%
+    entry_min, exit_max = get_thresholds(risk_free_rate)
+
     # 5. 计算每只股票的股息率分位数
     print(f"\n{'='*60}")
+    if risk_free_rate is not None:
+        print(f"  利率联动: 国债{risk_free_rate:.1%} → 入场≥{entry_min:.1%} 出场<{exit_max:.1%}")
     header = f"{'股票':<14} {'股息率':>6} {'分位':>5} {'价格':>7} {'体检':>4} {'信号':>6}  {'说明'}"
     print(header)
     print(f"{'-'*60}")
 
     dividends = fetch_batch_dividends(scan_codes, years=10, max_workers=3)
+
+    # 3b. 增强体检：借债分红 / 一次性特别股息 / 分红率恶化
+    quotes_all = fetch_batch_quotes(scan_codes)
+    xjll_data = fetch_batch_finance(scan_codes, "xjll", num=5)
+    lrb_multi = fetch_batch_finance(scan_codes, "lrb", num=5)
+    for code in scan_codes:
+        hc = health.get(code, HealthCheck(True, []))
+        div_list = dividends.get(code, [])
+        cf_data = xjll_data.get(code, [])
+        lr_data = lrb_multi.get(code, [])
+        quote = quotes_all.get(code, {})
+
+        # 借债分红
+        bp = detect_borrow_to_pay(cf_data, div_list)
+        if bp.detected:
+            hc.warnings.append(bp.reason)
+            hc.passed = False
+
+        # 一次性特别股息
+        sp = detect_one_time_special_dividend(div_list)
+        if sp.detected:
+            hc.warnings.append(sp.reason)
+            hc.passed = False
+
+        # 分红率渐进恶化：从 lrb 多期数据计算趋势
+        payouts = []
+        for lr in lr_data:
+            date_str = lr.get("_date", "")
+            if len(date_str) < 4:
+                continue
+            net_profit_ttm = float(lr.get("NPParentCompanyOwnersTTM", 0) or 0)
+            total_shares = float(quote.get("total_shares", 0) or 0)
+            if net_profit_ttm <= 0 or total_shares <= 0:
+                continue
+            price = float(quote.get("price", 0))
+            dy = float(quote.get("dividend_yield", 0))
+            dps = dy * price
+            payout_ratio = (dps * total_shares) / net_profit_ttm
+            if payout_ratio > 0:
+                payouts.append({"_date": date_str, "payout_ratio": payout_ratio})
+        pd = detect_payout_deterioration(payouts)
+        if pd.detected:
+            hc.warnings.append(pd.reason)
+            hc.passed = False
+
+        health[code] = hc
 
     # 构建扫描列表：池内标的 + 池外持仓
     scan_items = []  # [(code, name, in_pool), ...]
@@ -244,6 +300,7 @@ def run_daily_scan(send_email: bool = False):
             "yield_history": yield_history,
             "current_yield": current_yield,
             "current_price": current_price,
+            "dividends": div_list,
         })
 
         hc = health.get(code, HealthCheck(True, []))
@@ -263,7 +320,7 @@ def run_daily_scan(send_email: bool = False):
             except ValueError:
                 pass
 
-            exit_full = current_yield < EXIT_YIELD_MAX
+            exit_full = current_yield < exit_max
             exit_half = not halved and percentile < EXIT_PERCENTILE
             min_hold_ok = isinstance(days_held, int) and days_held >= 20
 
@@ -278,8 +335,8 @@ def run_daily_scan(send_email: bool = False):
                 signal_type = "—"
                 if percentile >= EXIT_PERCENTILE:
                     blocks.append(f"分位{percentile:.0f}≥{EXIT_PERCENTILE}")
-                if current_yield >= EXIT_YIELD_MAX:
-                    blocks.append(f"dy{current_yield:.1%}≥{EXIT_YIELD_MAX:.1%}")
+                if current_yield >= exit_max:
+                    blocks.append(f"dy{current_yield:.1%}≥{exit_max:.1%}")
                 if halved:
                     blocks.append("已半卖")
 
@@ -307,14 +364,14 @@ def run_daily_scan(send_email: bool = False):
                     pass
 
             pct_ok = percentile >= ENTRY_PERCENTILE
-            yield_ok = current_yield >= ENTRY_YIELD_MIN
+            yield_ok = current_yield >= entry_min
             cool_ok = cooldown_ok
 
             blocks = []
             if not pct_ok:
                 blocks.append(f"分位{percentile:.0f}<{ENTRY_PERCENTILE}")
             if not yield_ok:
-                blocks.append(f"dy{current_yield:.1%}<{ENTRY_YIELD_MIN:.1%}")
+                blocks.append(f"dy{current_yield:.1%}<{entry_min:.1%}")
             if not cool_ok:
                 blocks.append("冷却期")
 
@@ -332,7 +389,9 @@ def run_daily_scan(send_email: bool = False):
                   f"{health_icon:>4}  {signal_type:>4}  {block_str}")
 
     # 6. 生成信号（仅体检通过的才作为正式信号）
-    signals = generate_percentile_signals(stocks_data, holdings, last_signal_date)
+    signals = generate_percentile_signals(
+        stocks_data, holdings, last_signal_date, risk_free_rate=risk_free_rate,
+    )
 
     # 将体检未通过的信号标记为警告
     clean_signals = []
@@ -430,6 +489,12 @@ def run_daily_scan(send_email: bool = False):
                 print("  邮件发送失败，请检查 SMTP 配置")
         else:
             print("  今日无信号，跳过邮件发送。")
+
+    # 10. 构建投资面板
+    print(f"\n{'='*60}")
+    print("📊 构建投资面板...")
+    from scripts.build_dashboard import build
+    build()
 
 
 if __name__ == "__main__":

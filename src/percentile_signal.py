@@ -17,6 +17,22 @@ EXIT_PERCENTILE = 20          # 股息率 < 20 分位 → 卖出
 ENTRY_YIELD_MIN = 0.035       # 入场绝对底线：股息率 ≥ 3.5%
 EXIT_YIELD_MAX = 0.025        # 出场绝对底线：股息率 < 2.5% → 全卖
 PERCENTILE_WINDOW = 750       # 分位数窗口（约 3 年交易日）
+DPS_GROWTH_EXIT_BLOCK = 0.10  # DPS CAGR ≥ 10% → 阻止出场（保护赢家）
+RISK_PREMIUM = 0.01            # 入场风险溢价：国债 + 1%
+
+
+def get_thresholds(risk_free_rate: float | None = None) -> tuple[float, float]:
+    """获取利率联动的入场/出场股息率阈值。
+
+    risk_free_rate: 十年期国债收益率（如 0.03 = 3%）。None 则回退默认值。
+
+    返回 (entry_min, exit_max):
+      - entry_min = risk_free_rate + 1%（风险溢价）
+      - exit_max  = risk_free_rate（与国债打平即无持有理由）
+    """
+    if risk_free_rate is None:
+        return (ENTRY_YIELD_MIN, EXIT_YIELD_MAX)
+    return (risk_free_rate + RISK_PREMIUM, risk_free_rate)
 
 
 @dataclass
@@ -36,6 +52,54 @@ def calc_percentile(yield_history: list[float], current_yield: float) -> float:
         return 50.0
     count_below = sum(1 for y in yield_history if y <= current_yield)
     return count_below / len(yield_history) * 100
+
+
+def calc_dps_cagr(dividends: list[dict]) -> float:
+    """计算每股分红（DPS）的年化复合增长率。
+
+    按除权年份汇总每股现金分红，计算 CAGR。
+    需要至少 2 年数据，否则返回 0。
+
+    返回 CAGR 小数（如 0.15 = 15% 年增长）。
+    """
+    if not dividends:
+        return 0.0
+
+    # 按年份汇总 DPS
+    year_dps: dict[int, float] = {}
+    for div in dividends:
+        if div.get("dividendFlag") != "是":
+            continue
+        ex_date_str = div.get("exDiviDate", "")
+        if not ex_date_str or len(ex_date_str) != 8:
+            continue
+        try:
+            year = int(ex_date_str[:4])
+        except ValueError:
+            continue
+        dps = float(div.get("cashDiviRMB", 0)) / 10
+        year_dps[year] = year_dps.get(year, 0.0) + dps
+
+    if len(year_dps) < 2:
+        return 0.0
+
+    sorted_years = sorted(year_dps.keys())
+    first_year = sorted_years[0]
+    last_year = sorted_years[-1]
+    n_years = last_year - first_year
+
+    if n_years <= 0:
+        return 0.0
+
+    first_dps = year_dps[first_year]
+    last_dps = year_dps[last_year]
+
+    if first_dps <= 0:
+        return 0.0
+
+    # CAGR = (last / first) ^ (1 / n_years) - 1
+    cagr = (last_dps / first_dps) ** (1.0 / n_years) - 1.0
+    return cagr
 
 
 def calc_trailing_12m_dividend(dividends: list[dict], current_date: str) -> float:
@@ -95,12 +159,15 @@ def generate_percentile_signals(
     stocks_data: list[dict],
     holdings: dict[str, dict],
     last_signal_date: dict[str, str] | None = None,
+    *,
+    risk_free_rate: float | None = None,
 ) -> list[PercentileSignal]:
     """生成分位数策略信号。
 
     stocks_data: [{code, name, yield_history, current_yield, current_price}, ...]
     holdings: {code: {buy_price, buy_date}}
     last_signal_date: {code: last_exit_date} 用于冷却期
+    risk_free_rate: 十年期国债收益率，用于动态阈值。None 则用默认值。
 
     返回信号列表。
     """
@@ -108,6 +175,7 @@ def generate_percentile_signals(
     if last_signal_date is None:
         last_signal_date = {}
 
+    entry_min, exit_max = get_thresholds(risk_free_rate)
     today = datetime.now().strftime("%Y-%m-%d")
 
     for sd in stocks_data:
@@ -134,14 +202,14 @@ def generate_percentile_signals(
                 except ValueError:
                     pass
 
-            if cooldown_ok and percentile >= ENTRY_PERCENTILE and current_yield >= ENTRY_YIELD_MIN:
+            if cooldown_ok and percentile >= ENTRY_PERCENTILE and current_yield >= entry_min:
                 signals.append(PercentileSignal(
                     code=code,
                     name=name,
                     type="entry",
                     reason=(
                         f"股息率{current_yield:.1%}处于{percentile:.0f}分位"
-                        f"（≥{ENTRY_PERCENTILE}分位），绝对股息率≥{ENTRY_YIELD_MIN:.1%}"
+                        f"（≥{ENTRY_PERCENTILE}分位），绝对股息率≥{entry_min:.1%}"
                     ),
                     price=current_price,
                     dividend_yield=current_yield,
@@ -163,11 +231,19 @@ def generate_percentile_signals(
             if not min_hold_ok:
                 continue
 
+            # DPS 增长保护：若每股分红在持续高速增长，
+            # 即使股价涨导致股息率压缩，也不应卖出赢家。
+            dividends = sd.get("dividends")
+            if dividends:
+                dps_cagr = calc_dps_cagr(dividends)
+                if dps_cagr >= DPS_GROWTH_EXIT_BLOCK:
+                    continue  # DPS 高增长，不出场
+
             # 二级：股息率跌破绝对底线 → 全卖
-            if current_yield < EXIT_YIELD_MAX:
+            if current_yield < exit_max:
                 signals.append(PercentileSignal(
                     code=code, name=name, type="exit",
-                    reason=f"股息率{current_yield:.1%}<{EXIT_YIELD_MAX:.1%}，清仓",
+                    reason=f"股息率{current_yield:.1%}<{exit_max:.1%}，清仓",
                     price=current_price, dividend_yield=current_yield,
                     percentile=percentile,
                 ))
