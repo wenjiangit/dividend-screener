@@ -7,10 +7,11 @@
 import json
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from src.screener import StockData
 
@@ -24,18 +25,40 @@ class PipelineError(Exception):
     pass
 
 
-def _run_westock(args: str) -> dict:
-    """执行 westock-data 命令并返回解析后的 JSON。"""
-    cmd = f"{NODE_BIN} {WESTOCK_SCRIPT} {args} --raw"
-    result = subprocess.run(
-        cmd, shell=True, capture_output=True, text=True, timeout=60,
-    )
-    if result.returncode != 0:
-        raise PipelineError(f"westock-data 执行失败: {result.stderr[:500]}")
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
-        raise PipelineError(f"westock-data 返回非 JSON: {result.stdout[:200]}")
+def _run_westock(args: str, *, retries: int = 2, validator: Callable[[object], bool] | None = None) -> object:
+    """执行 westock-data 命令并返回解析后的 JSON。
+
+    retries: 最大重试次数（首次执行不算重试），遇到网络/解析错误时重试。
+    validator: 可选的结果校验函数，返回 False 视为失败并重试。
+    """
+    last_error: Exception | None = None
+
+    for attempt in range(retries + 1):
+        if attempt > 0:
+            delay = 1.0 * (2 ** (attempt - 1))  # 1s, 2s, 4s ...
+            time.sleep(delay)
+
+        cmd = f"{NODE_BIN} {WESTOCK_SCRIPT} {args} --raw"
+        result = subprocess.run(
+            cmd, shell=True, capture_output=True, text=True, timeout=60,
+        )
+        if result.returncode != 0:
+            last_error = PipelineError(f"westock-data 执行失败: {result.stderr[:500]}")
+            continue
+
+        try:
+            parsed = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            last_error = PipelineError(f"westock-data 返回非 JSON: {result.stdout[:200]}")
+            continue
+
+        if validator is not None and not validator(parsed):
+            last_error = PipelineError("westock-data 返回数据格式校验不通过")
+            continue
+
+        return parsed
+
+    raise last_error  # type: ignore[misc]
 
 
 # ── 批量获取 ──

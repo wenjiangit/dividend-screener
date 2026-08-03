@@ -280,7 +280,10 @@ def run_daily_scan(send_email: bool = False):
         # 获取 K 线（3 年）
         end = datetime.now().strftime("%Y-%m-%d")
         start = f"{datetime.now().year - 3}-01-01"
-        raw_kl = _run_westock(f"kline {code} --period day --start {start} --end {end}")
+        raw_kl = _run_westock(
+            f"kline {code} --period day --start {start} --end {end}",
+            retries=2, validator=lambda r: isinstance(r, list),
+        )
         kline = raw_kl if isinstance(raw_kl, list) else []
         if kline:
             kline.reverse()
