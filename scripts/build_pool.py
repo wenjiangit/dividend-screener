@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""构建标的池：从沪深港通标的自动发现 → 预筛选 → 基本面筛选 → 保存标的池。
+"""构建标的池：从沪深港通 + 沪深300 自动发现 → 预筛选 → 基本面筛选 → 保存标的池。
 
-数据源：沪深港通（connect）— 覆盖 A 股主要大中盘标的。
+数据源：沪深港通（connect）+ 沪深300 成分股，覆盖 A 股核心大中盘标的。
 分两步：
   1. 快筛：批量 quote 过滤掉股息率 < 3% 的（减少后续 API 调用）
   2. 精筛：对快筛通过的跑完整基本面 pipeline + screener
@@ -30,11 +30,24 @@ GROUP_CONSTRAINTS = {
 }
 
 
+def discover_hs300() -> list[dict]:
+    """从沪深300指数成分股发现候选股票。返回 [{code, name}, ...]。"""
+    raw = _run_westock("index constituent sh000300")
+    items = raw if isinstance(raw, list) else raw.get("data", [])
+    candidates: list[dict] = []
+    for item in items:
+        code = item.get("code", "")
+        if code:
+            candidates.append({"code": code, "name": item.get("name", code)})
+    return candidates
+
+
 def discover_candidates() -> list[dict]:
-    """从沪深港通发现候选股票。返回 [{code, name}, ...]。"""
+    """从沪深港通 + 沪深300 发现候选股票（去重）。返回 [{code, name}, ...]。"""
     candidates: list[dict] = []
     seen = set()
 
+    # 来源1: 沪深港通
     for exchange in ["sh", "sz"]:
         offset = 0
         while True:
@@ -51,6 +64,16 @@ def discover_candidates() -> list[dict]:
                 break
             offset += 100
 
+    # 来源2: 沪深300 成分股（补充 connect 未覆盖的大蓝筹）
+    hs300 = discover_hs300()
+    added = 0
+    for item in hs300:
+        code = item["code"]
+        if code not in seen:
+            seen.add(code)
+            candidates.append(item)
+            added += 1
+
     return candidates
 
 
@@ -59,11 +82,21 @@ def quick_filter(candidates: list[dict], min_yield: float = 0.03) -> list[str]:
     all_codes = [c["code"] for c in candidates]
     passed = []
 
-    # 分批查询（quote 批量也有上限）
-    BATCH = 50
+    # 小批量查询 + 逐只降级（API 批量模式在非交易时段不稳定）
+    BATCH = 10
     for i in range(0, len(all_codes), BATCH):
         chunk = all_codes[i:i + BATCH]
         quotes = fetch_batch_quotes(chunk)
+
+        # 批量失败时逐只降级查询
+        if not quotes:
+            for code in chunk:
+                try:
+                    single = fetch_batch_quotes([code])
+                    quotes.update(single)
+                except Exception:
+                    continue
+
         for code in chunk:
             q = quotes.get(code, {})
             dy = q.get("dividend_yield", 0)
@@ -78,7 +111,7 @@ def quick_filter(candidates: list[dict], min_yield: float = 0.03) -> list[str]:
 
 def main():
     # 1. 发现候选
-    print("🔍 发现候选标的（沪深港通）...")
+    print("🔍 发现候选标的（沪深港通 + 沪深300）...")
     candidates = discover_candidates()
     print(f"  共 {len(candidates)} 只")
     if not candidates:
