@@ -9,25 +9,21 @@
 """
 import json
 import sys
-from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from src.data_pipeline import _run_westock, fetch_batch_dividends, fetch_batch_finance, fetch_batch_quotes
+from src.data_pipeline import _run_westock, fetch_batch_dividends, fetch_batch_finance, fetch_batch_quotes, fetch_kline_cached, fetch_risk_free_rate
+from src.daily_health import HealthCheck, quick_health_check, run_enhanced_health_checks
 from src.percentile_signal import (
+    compute_signal_states,
     generate_percentile_signals,
     build_yield_history,
     calc_percentile,
     get_thresholds,
     ENTRY_PERCENTILE,
     EXIT_PERCENTILE,
-)
-from src.health_check import (
-    detect_borrow_to_pay,
-    detect_one_time_special_dividend,
-    detect_payout_deterioration,
 )
 from src.notifier import format_signals, send_notification
 
@@ -36,6 +32,7 @@ POOL_PATH = DATA_DIR / "screened_pool.json"
 HOLDINGS_PATH = DATA_DIR / "holdings.json"
 SIGNALS_PATH = DATA_DIR / "daily_signals.json"
 TRACKING_LOG = DATA_DIR / "signal_tracking.jsonl"
+HISTORY_LOG = DATA_DIR / "daily_history.jsonl"
 
 
 def load_json(path: Path):
@@ -52,76 +49,6 @@ def load_holdings() -> dict[str, dict]:
         return {}
     raw = load_json(HOLDINGS_PATH)
     return {h["code"]: h for h in raw.get("holdings", [])}
-
-
-# ── P1: 基本面快速体检 ──
-
-@dataclass
-class HealthCheck:
-    """快速体检结果。"""
-    passed: bool
-    warnings: list[str]  # 警告信息
-
-
-def quick_health_check(codes: list[str]) -> dict[str, HealthCheck]:
-    """对标的池做快速基本面体检。
-
-    检查项：
-    1. ROE 是否突然转负或暴跌 50%+
-    2. 股息率是否异常飙升（> 3x 历史均值 → 股价崩了但分红还没砍）
-
-    返回 {code: HealthCheck}。
-    """
-    quotes = fetch_batch_quotes(codes)
-    lrb_data = fetch_batch_finance(codes, "lrb", num=5)
-
-    results: dict[str, HealthCheck] = {}
-
-    for code in codes:
-        warnings = []
-        quote = quotes.get(code, {})
-        lrb = lrb_data.get(code, [])
-
-        # 检查 1: ROE 相关——净利润是否突然恶化
-        if len(lrb) >= 5:
-            # 最近两个同季度同比
-            current_q_np = float(lrb[0].get("NPParentCompanyOwners_Q", 0) or 0)
-            # 尝试找去年同期（约 4 个位置之前）
-            prev_year_idx = None
-            current_date = lrb[0].get("_date", "")
-            for j in range(1, len(lrb)):
-                if lrb[j].get("_date", "")[:4] == str(int(current_date[:4]) - 1):
-                    prev_year_idx = j
-                    break
-            if prev_year_idx is None and len(lrb) >= 5:
-                prev_year_idx = 4  # 回退 4 期作为近似
-
-            if prev_year_idx:
-                prev_q_np = float(lrb[prev_year_idx].get("NPParentCompanyOwners_Q", 0) or 0)
-                if prev_q_np > 0:
-                    if current_q_np <= 0:
-                        warnings.append(f"单季净利润转负（{current_q_np/1e8:.1f}亿）")
-                    elif current_q_np < prev_q_np * 0.5:
-                        warnings.append(f"单季净利润同比降{100 - current_q_np/prev_q_np*100:.0f}%")
-
-            # 检查 TTM 净利润趋势
-            ttm_current = float(lrb[0].get("NPParentCompanyOwnersTTM", 0) or 0)
-            ttm_prev = float(lrb[4].get("NPParentCompanyOwnersTTM", 0) or 0) if len(lrb) >= 5 else 0
-            if ttm_prev > 0 and ttm_current < ttm_prev * 0.5:
-                warnings.append(f"TTM净利润同比降{100 - ttm_current/ttm_prev*100:.0f}%")
-
-        # 检查 2: 股息率异常飙升（股价崩盘陷阱）
-        current_dy = quote.get("dividend_yield", 0)
-        name = quote.get("name", code)
-        if current_dy > 0.10:  # 股息率 > 10% 通常意味着股价暴跌
-            warnings.append(f"股息率{current_dy:.1%}异常偏高，可能股价暴跌")
-
-        results[code] = HealthCheck(
-            passed=len(warnings) == 0,
-            warnings=warnings,
-        )
-
-    return results
 
 
 def append_tracking_log(signals: list, health: dict[str, HealthCheck]):
@@ -179,9 +106,11 @@ def run_daily_scan(send_email: bool = False):
     else:
         print("当前持仓: 无（纸面跟踪）")
 
-    # 3. 快速体检
+    # 3. 统一拉取基本面数据（后面复用，避免重复调用 API）
     print("\n🔍 基本面快速体检...")
-    health = quick_health_check(scan_codes)
+    quotes_all = fetch_batch_quotes(scan_codes)
+    lrb_multi = fetch_batch_finance(scan_codes, "lrb", num=5)
+    health = quick_health_check(scan_codes, quotes=quotes_all, lrb_data=lrb_multi)
     unhealthy = {c: h for c, h in health.items() if not h.passed}
     if unhealthy:
         print(f"  ⚠️  {len(unhealthy)} 只触发警告:")
@@ -203,8 +132,8 @@ def run_daily_scan(send_email: bool = False):
                 if code not in last_signal_date or date > last_signal_date[code]:
                     last_signal_date[code] = date
 
-    # 4b. 利率联动阈值（TODO: 从外部数据源获取十年期国债收益率）
-    risk_free_rate = None  # None = 使用默认硬编码阈值 3.5%/2.5%
+    # 4b. 利率联动阈值
+    risk_free_rate = fetch_risk_free_rate()
     entry_min, exit_max = get_thresholds(risk_free_rate)
 
     # 5. 计算每只股票的股息率分位数
@@ -218,50 +147,7 @@ def run_daily_scan(send_email: bool = False):
     dividends = fetch_batch_dividends(scan_codes, years=10, max_workers=3)
 
     # 3b. 增强体检：借债分红 / 一次性特别股息 / 分红率恶化
-    quotes_all = fetch_batch_quotes(scan_codes)
-    xjll_data = fetch_batch_finance(scan_codes, "xjll", num=5)
-    lrb_multi = fetch_batch_finance(scan_codes, "lrb", num=5)
-    for code in scan_codes:
-        hc = health.get(code, HealthCheck(True, []))
-        div_list = dividends.get(code, [])
-        cf_data = xjll_data.get(code, [])
-        lr_data = lrb_multi.get(code, [])
-        quote = quotes_all.get(code, {})
-
-        # 借债分红
-        bp = detect_borrow_to_pay(cf_data, div_list)
-        if bp.detected:
-            hc.warnings.append(bp.reason)
-            hc.passed = False
-
-        # 一次性特别股息
-        sp = detect_one_time_special_dividend(div_list)
-        if sp.detected:
-            hc.warnings.append(sp.reason)
-            hc.passed = False
-
-        # 分红率渐进恶化：从 lrb 多期数据计算趋势
-        payouts = []
-        for lr in lr_data:
-            date_str = lr.get("_date", "")
-            if len(date_str) < 4:
-                continue
-            net_profit_ttm = float(lr.get("NPParentCompanyOwnersTTM", 0) or 0)
-            total_shares = float(quote.get("total_shares", 0) or 0)
-            if net_profit_ttm <= 0 or total_shares <= 0:
-                continue
-            price = float(quote.get("price", 0))
-            dy = float(quote.get("dividend_yield", 0))
-            dps = dy * price
-            payout_ratio = (dps * total_shares) / net_profit_ttm
-            if payout_ratio > 0:
-                payouts.append({"_date": date_str, "payout_ratio": payout_ratio})
-        pd = detect_payout_deterioration(payouts)
-        if pd.detected:
-            hc.warnings.append(pd.reason)
-            hc.passed = False
-
-        health[code] = hc
+    health = run_enhanced_health_checks(scan_codes, health, quotes_all, dividends, lrb_multi)
 
     # 构建扫描列表：池内标的 + 池外持仓
     scan_items = []  # [(code, name, in_pool), ...]
@@ -277,25 +163,12 @@ def run_daily_scan(send_email: bool = False):
     for code, name, in_pool in scan_items:
         div_list = dividends.get(code, [])
 
-        # 获取 K 线（3 年）
-        end = datetime.now().strftime("%Y-%m-%d")
-        start = f"{datetime.now().year - 3}-01-01"
-        raw_kl = _run_westock(
-            f"kline {code} --period day --start {start} --end {end}",
-            retries=2, validator=lambda r: isinstance(r, list),
-        )
-        kline = raw_kl if isinstance(raw_kl, list) else []
-        if kline:
-            kline.reverse()
-
+        kline = fetch_kline_cached(code, lookback_years=3)
         yield_history, current_yield, current_price = build_yield_history(kline, div_list)
 
         if current_yield <= 0:
             print(f"  {'—':>4} {name:<10} {'N/A':>6} {'?':>5} {'?':>7}       {'—':>6}  无股息率数据")
             continue
-
-        percentile = calc_percentile(yield_history, current_yield)
-        is_holding = code in holdings
 
         stocks_data.append({
             "code": code,
@@ -306,95 +179,88 @@ def run_daily_scan(send_email: bool = False):
             "dividends": div_list,
         })
 
+    # 6. 统一计算信号状态（单一起源）
+    all_states = compute_signal_states(
+        stocks_data, holdings, last_signal_date, risk_free_rate=risk_free_rate,
+    )
+    signal_map = {s.code: s for s in all_states}
+    signals = [s for s in all_states if s.type]
+
+    # 7. 显示扫描结果（由 signal_map 驱动，逻辑与信号计算完全一致）
+    # 重建 scan_items 对应的 name/pool 映射用于显示
+    pool_lookup = {s["code"]: s["name"] for s in pool}
+    pool_code_set = {s["code"] for s in pool}
+
+    for sd in stocks_data:
+        code = sd["code"]
+        name = pool_lookup.get(code, sd["name"])
+        in_pool = code in pool_code_set
+
+        ss = signal_map.get(code)
+        if not ss:
+            continue
+
+        percentile = ss.percentile
+        current_yield = ss.dividend_yield
+        current_price = ss.price
+        signal_type = ss.type or "—"
+        reason = ss.reason
+
+        is_holding = code in holdings
         hc = health.get(code, HealthCheck(True, []))
         health_icon = "✓" if hc.passed else "⚠"
 
-        # 标记池外状态
-        pool_tag = "" if in_pool else " [池外]"
+        # 显示信号类型映射
+        display_type = signal_type
+        if signal_type == "exit":
+            display_type = "全卖"
+        elif signal_type == "exit_half":
+            display_type = "半卖"
+        elif signal_type == "entry":
+            if not hc.passed:
+                display_type = "⚠入场"
+                reason = f"体检:{';'.join(hc.warnings)} | {reason}"
+            else:
+                display_type = "入场"
 
+        # 持仓天数
+        extra_info = ""
         if is_holding:
             hold_info = holdings[code]
             buy_date = hold_info.get("buy_date", "?")
             halved = hold_info.get("halved", False)
             days_held = "?"
             try:
-                bd = datetime.strptime(buy_date, "%Y-%m-%d")
-                days_held = (datetime.now() - bd).days
+                days_held = (datetime.now() - datetime.strptime(buy_date, "%Y-%m-%d")).days
             except ValueError:
                 pass
-
-            exit_full = current_yield < exit_max
-            exit_half = not halved and percentile < EXIT_PERCENTILE
-            min_hold_ok = isinstance(days_held, int) and days_held >= 20
-
-            blocks = []
-            if not min_hold_ok:
-                blocks.append(f"持仓{days_held}d<20d")
-            elif exit_full:
-                signal_type = "全卖"
-            elif exit_half:
-                signal_type = "半卖"
-            else:
-                signal_type = "—"
-                if percentile >= EXIT_PERCENTILE:
-                    blocks.append(f"分位{percentile:.0f}≥{EXIT_PERCENTILE}")
-                if current_yield >= exit_max:
-                    blocks.append(f"dy{current_yield:.1%}≥{exit_max:.1%}")
-                if halved:
-                    blocks.append("已半卖")
-
-            block_str = " | ".join(blocks) if blocks else ""
             halved_str = " [已半卖]" if halved else ""
-            print(f"  {signal_type:>4} {name:<10} {current_yield:>5.1%} {percentile:>4.0f} {current_price:>6.2f}  "
-                  f"{health_icon:>4}  {signal_type:>4}  持仓{days_held}d{halved_str}{pool_tag} {block_str}")
-        else:
-            # 池外股票不生成入场信号
-            if not in_pool:
-                signal_type = "—"
-                blocks = ["池外"]
-                block_str = " | ".join(blocks)
-                print(f"  {signal_type:>4} {name:<10} {current_yield:>5.1%} {percentile:>4.0f} {current_price:>6.2f}  "
-                      f"{health_icon:>4}  {signal_type:>4}  {block_str}")
-                continue
+            extra_info = f"  持仓{days_held}d{halved_str}"
+        elif not in_pool:
+            display_type = "—"
+            reason = "池外"
+            extra_info = " [池外]"
 
-            last_exit = last_signal_date.get(code, "")
-            cooldown_ok = True
-            if last_exit:
-                try:
-                    le = datetime.strptime(last_exit, "%Y-%m-%d")
-                    cooldown_ok = (datetime.now() - le).days >= 10
-                except ValueError:
-                    pass
+        print(f"  {display_type:>4} {name:<10} {current_yield:>5.1%} {percentile:>4.0f} {current_price:>6.2f}  "
+              f"{health_icon:>4}  {display_type:>4}{extra_info} {reason}")
 
-            pct_ok = percentile >= ENTRY_PERCENTILE
-            yield_ok = current_yield >= entry_min
-            cool_ok = cooldown_ok
-
-            blocks = []
-            if not pct_ok:
-                blocks.append(f"分位{percentile:.0f}<{ENTRY_PERCENTILE}")
-            if not yield_ok:
-                blocks.append(f"dy{current_yield:.1%}<{entry_min:.1%}")
-            if not cool_ok:
-                blocks.append("冷却期")
-
-            signal_ok = pct_ok and yield_ok and cool_ok
-            if signal_ok and not hc.passed:
-                signal_type = "⚠入场"
-                blocks.append(f"体检:{';'.join(hc.warnings)}")
-            elif signal_ok:
-                signal_type = "入场"
-            else:
-                signal_type = "—"
-
-            block_str = " | ".join(blocks) if blocks else ""
-            print(f"  {signal_type:>4} {name:<10} {current_yield:>5.1%} {percentile:>4.0f} {current_price:>6.2f}  "
-                  f"{health_icon:>4}  {signal_type:>4}  {block_str}")
-
-    # 6. 生成信号（仅体检通过的才作为正式信号）
-    signals = generate_percentile_signals(
-        stocks_data, holdings, last_signal_date, risk_free_rate=risk_free_rate,
-    )
+    # 保存扫描历史（供分位趋势分析）
+    history_entry = {
+        "date": today_str,
+        "risk_free_rate": risk_free_rate,
+        "entry_min": entry_min,
+        "exit_max": exit_max,
+        "stocks": [
+            {
+                "code": s.code, "name": s.name,
+                "yield": s.dividend_yield, "percentile": s.percentile,
+                "price": s.price, "signal": s.type,
+            }
+            for s in all_states
+        ],
+    }
+    with open(HISTORY_LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(history_entry, ensure_ascii=False) + "\n")
 
     # 将体检未通过的信号标记为警告
     clean_signals = []
@@ -497,7 +363,7 @@ def run_daily_scan(send_email: bool = False):
     print(f"\n{'='*60}")
     print("📊 构建投资面板...")
     from scripts.build_dashboard import build
-    build()
+    build(quotes_cache=quotes_all)
 
 
 if __name__ == "__main__":

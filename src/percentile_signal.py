@@ -155,23 +155,22 @@ def build_yield_history(
     return window_yields, current_yield, current_price
 
 
-def generate_percentile_signals(
+def compute_signal_states(
     stocks_data: list[dict],
     holdings: dict[str, dict],
     last_signal_date: dict[str, str] | None = None,
     *,
     risk_free_rate: float | None = None,
 ) -> list[PercentileSignal]:
-    """生成分位数策略信号。
+    """计算所有股票的分位数信号状态（单一起源，供显示和信号生成共用）。
 
-    stocks_data: [{code, name, yield_history, current_yield, current_price}, ...]
-    holdings: {code: {buy_price, buy_date}}
-    last_signal_date: {code: last_exit_date} 用于冷却期
-    risk_free_rate: 十年期国债收益率，用于动态阈值。None 则用默认值。
+    返回每只股票的 PercentileSignal：
+      - type 为 "entry"/"exit"/"exit_half" → 触发了信号
+      - type 为 "" → 未触发信号，reason 含阻塞原因
 
-    返回信号列表。
+    与 generate_percentile_signals 逻辑完全一致（含 DPS 增长保护）。
     """
-    signals: list[PercentileSignal] = []
+    states: list[PercentileSignal] = []
     if last_signal_date is None:
         last_signal_date = {}
 
@@ -203,16 +202,25 @@ def generate_percentile_signals(
                     pass
 
             if cooldown_ok and percentile >= ENTRY_PERCENTILE and current_yield >= entry_min:
-                signals.append(PercentileSignal(
-                    code=code,
-                    name=name,
-                    type="entry",
-                    reason=(
-                        f"股息率{current_yield:.1%}处于{percentile:.0f}分位"
-                        f"（≥{ENTRY_PERCENTILE}分位），绝对股息率≥{entry_min:.1%}"
-                    ),
-                    price=current_price,
-                    dividend_yield=current_yield,
+                states.append(PercentileSignal(
+                    code=code, name=name, type="entry",
+                    reason=f"股息率{current_yield:.1%}处于{percentile:.0f}分位"
+                           f"（≥{ENTRY_PERCENTILE}分位），绝对股息率≥{entry_min:.1%}",
+                    price=current_price, dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
+            else:
+                blocks = []
+                if not cooldown_ok:
+                    blocks.append("冷却期")
+                if percentile < ENTRY_PERCENTILE:
+                    blocks.append(f"分位{percentile:.0f}<{ENTRY_PERCENTILE}")
+                if current_yield < entry_min:
+                    blocks.append(f"dy{current_yield:.1%}<{entry_min:.1%}")
+                states.append(PercentileSignal(
+                    code=code, name=name, type="",
+                    reason=" | ".join(blocks) if blocks else "等待入场条件",
+                    price=current_price, dividend_yield=current_yield,
                     percentile=percentile,
                 ))
         else:
@@ -221,27 +229,41 @@ def generate_percentile_signals(
             buy_date_str = holding_info.get("buy_date", "")
             halved = holding_info.get("halved", False)
             min_hold_ok = True
+            days_held = 0
             if buy_date_str:
                 try:
                     buy_date = datetime.strptime(buy_date_str, "%Y-%m-%d")
-                    min_hold_ok = (datetime.now() - buy_date).days >= 20
+                    days_held = (datetime.now() - buy_date).days
+                    min_hold_ok = days_held >= 20
                 except ValueError:
                     pass
 
             if not min_hold_ok:
+                states.append(PercentileSignal(
+                    code=code, name=name, type="",
+                    reason=f"持仓{days_held}d<20d",
+                    price=current_price, dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
                 continue
 
-            # DPS 增长保护：若每股分红在持续高速增长，
-            # 即使股价涨导致股息率压缩，也不应卖出赢家。
+            # DPS 增长保护
             dividends = sd.get("dividends")
+            dps_cagr = 0.0
             if dividends:
                 dps_cagr = calc_dps_cagr(dividends)
                 if dps_cagr >= DPS_GROWTH_EXIT_BLOCK:
-                    continue  # DPS 高增长，不出场
+                    states.append(PercentileSignal(
+                        code=code, name=name, type="",
+                        reason=f"DPS年增{dps_cagr:.0%}≥{DPS_GROWTH_EXIT_BLOCK:.0%}，保护持有",
+                        price=current_price, dividend_yield=current_yield,
+                        percentile=percentile,
+                    ))
+                    continue
 
             # 二级：股息率跌破绝对底线 → 全卖
             if current_yield < exit_max:
-                signals.append(PercentileSignal(
+                states.append(PercentileSignal(
                     code=code, name=name, type="exit",
                     reason=f"股息率{current_yield:.1%}<{exit_max:.1%}，清仓",
                     price=current_price, dividend_yield=current_yield,
@@ -249,11 +271,41 @@ def generate_percentile_signals(
                 ))
             # 一级：分位走低但股息率还行 → 卖一半锁利
             elif not halved and percentile < EXIT_PERCENTILE:
-                signals.append(PercentileSignal(
+                states.append(PercentileSignal(
                     code=code, name=name, type="exit_half",
                     reason=f"股息率{current_yield:.1%}分位降至{percentile:.0f}（<{EXIT_PERCENTILE}），卖一半锁利",
                     price=current_price, dividend_yield=current_yield,
                     percentile=percentile,
                 ))
+            else:
+                blocks = []
+                if percentile >= EXIT_PERCENTILE:
+                    blocks.append(f"分位{percentile:.0f}≥{EXIT_PERCENTILE}")
+                if current_yield >= exit_max:
+                    blocks.append(f"dy{current_yield:.1%}≥{exit_max:.1%}")
+                if halved:
+                    blocks.append("已半卖")
+                states.append(PercentileSignal(
+                    code=code, name=name, type="",
+                    reason=" | ".join(blocks) if blocks else "持有中",
+                    price=current_price, dividend_yield=current_yield,
+                    percentile=percentile,
+                ))
 
-    return signals
+    return states
+
+
+def generate_percentile_signals(
+    stocks_data: list[dict],
+    holdings: dict[str, dict],
+    last_signal_date: dict[str, str] | None = None,
+    *,
+    risk_free_rate: float | None = None,
+) -> list[PercentileSignal]:
+    """生成分位数策略信号（仅返回触发信号的结果）。
+
+    内部调用 compute_signal_states，过滤掉无信号的结果。
+    """
+    return [s for s in compute_signal_states(
+        stocks_data, holdings, last_signal_date, risk_free_rate=risk_free_rate,
+    ) if s.type]

@@ -377,3 +377,112 @@ def fetch_and_screen(codes: list[str]) -> list[StockData]:
     stocks = build_stock_data(codes)
     pool = screen(stocks)
     return pool
+
+
+# ── 无风险利率 ──
+
+def fetch_risk_free_rate(
+    rate_file: Path | None = None,
+    max_age_days: int = 7,
+) -> float | None:
+    """获取十年期国债收益率（无风险利率）。
+
+    从本地缓存文件读取，超过 max_age_days 天则返回 None（回退默认阈值）。
+    文件格式: {"rate": 0.01705, "updated": "2026-08-03", ...}
+    """
+    if rate_file is None:
+        rate_file = Path(__file__).parent.parent / "data" / "risk_free_rate.json"
+
+    if not rate_file.exists():
+        return None
+
+    try:
+        data = json.loads(rate_file.read_text(encoding="utf-8"))
+        rate = data.get("rate")
+        if rate is None:
+            return None
+
+        updated_str = data.get("updated", "")
+        if updated_str:
+            updated = datetime.strptime(updated_str, "%Y-%m-%d")
+            if (datetime.now() - updated).days > max_age_days:
+                return None  # 数据过期，回退默认阈值
+
+        return float(rate)
+    except (json.JSONDecodeError, ValueError, OSError):
+        return None
+
+
+# ── K 线缓存 ──
+
+def fetch_kline_cached(
+    code: str,
+    cache_dir: Path | None = None,
+    lookback_years: int = 3,
+) -> list[dict]:
+    """获取 K 线数据，优先使用本地缓存，仅增量拉取新日期。
+
+    缓存文件：{cache_dir}/{code}_kline.json
+    返回升序排列的日线列表。
+    """
+    import os
+
+    if cache_dir is None:
+        cache_dir = Path(__file__).parent.parent / "data" / "backtest"
+
+    cache_path = cache_dir / f"{code}_kline.json"
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    # 读本地缓存
+    cached: list[dict] = []
+    last_cached_date: str | None = None
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, list) and cached:
+                last_cached_date = cached[-1].get("date", "")
+        except (json.JSONDecodeError, OSError):
+            cached = []
+
+    # 确定拉取区间
+    if last_cached_date and last_cached_date >= today:
+        return cached
+
+    if last_cached_date:
+        # 增量：从最后缓存日 + 1 天开始
+        from datetime import timedelta
+        try:
+            lcd = datetime.strptime(last_cached_date, "%Y-%m-%d")
+            fetch_start = (lcd + timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            fetch_start = f"{datetime.now().year - lookback_years}-01-01"
+    else:
+        fetch_start = f"{datetime.now().year - lookback_years}-01-01"
+
+    # 拉取增量
+    raw = _run_westock(
+        f"kline {code} --period day --start {fetch_start} --end {today}",
+        retries=2,
+        validator=lambda r: isinstance(r, list),
+    )
+
+    new_bars: list[dict] = raw if isinstance(raw, list) else []
+
+    if not new_bars:
+        return cached
+
+    # 合并：去重，保持升序
+    existing_dates = {b["date"] for b in cached}
+    for bar in reversed(new_bars):  # API 返回降序，翻转后追加
+        if bar.get("date") not in existing_dates:
+            cached.append(bar)
+            existing_dates.add(bar.get("date"))
+
+    # 确保升序
+    cached.sort(key=lambda b: b.get("date", ""))
+
+    # 写回缓存
+    os.makedirs(str(cache_dir), exist_ok=True)
+    cache_path.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
+
+    return cached
