@@ -152,6 +152,12 @@ def run_daily_scan(send_email: bool = False):
 
     dividends = fetch_batch_dividends(scan_codes, years=10, max_workers=3)
 
+    # 持仓股分红数据保护:空分红会导致出场信号漏触发(T010)
+    for code in holdings:
+        if not dividends.get(code):
+            name = holdings[code].get("name", code)
+            print(f"  ⚠️  持仓股 {name}({code}) 无分红数据,出场信号可能漏触发")
+
     # 3b. 增强体检：借债分红 / 一次性特别股息 / 分红率恶化
     health = run_enhanced_health_checks(scan_codes, health, quotes_all, dividends, lrb_multi)
 

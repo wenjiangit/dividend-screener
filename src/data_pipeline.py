@@ -126,8 +126,19 @@ def fetch_batch_finance(codes: list[str], finance_type: str, num: int = 1) -> di
 
 
 def fetch_dividend_single(code: str, years: int = 10) -> list[dict]:
-    """获取单只股票分红历史（batch 模式下 sections 无 code 标识，不可靠）。"""
-    raw = _run_westock(f"dividend list {code} --years {years} --all")
+    """获取单只股票分红历史（batch 模式下 sections 无 code 标识，不可靠）。
+
+    空分红视为拉取失败(红利股池应有分红),触发 _run_westock 重试(应对并发限流)。
+    重试仍空则返回 [](由调用方决定告警)。
+    """
+    try:
+        raw = _run_westock(
+            f"dividend list {code} --years {years} --all",
+            retries=2,
+            validator=lambda r: isinstance(r, list) and bool(r),
+        )
+    except PipelineError:
+        return []
     if isinstance(raw, list):
         return raw
     return []

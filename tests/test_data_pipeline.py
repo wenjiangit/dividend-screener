@@ -31,3 +31,31 @@ class TestFetchRiskFreeRateLive:
             raise data_pipeline.PipelineError("fail")
         monkeypatch.setattr(data_pipeline, "_run_westock", raise_err)
         assert data_pipeline.fetch_risk_free_rate_live() is None
+
+
+class TestFetchDividendSingleRetry:
+    """fetch_dividend_single 空分红重试(T010)。"""
+
+    def test_empty_triggers_retry_until_success(self, monkeypatch):
+        """空分红触发重试,第3次成功返回数据。"""
+        import subprocess
+        import time
+        calls = []
+        def mock_run(cmd, **kw):
+            calls.append(1)
+            out = "[]" if len(calls) < 3 else '[{"exDiviDate":"20240615","cashDiviRMB":10,"dividendFlag":"是"}]'
+            return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+        monkeypatch.setattr(subprocess, "run", mock_run)
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        result = data_pipeline.fetch_dividend_single("sh600036")
+        assert len(result) == 1, f"应重试到成功, got {len(result)}"
+        assert len(calls) == 3, f"应调用3次(2空+1成功), got {len(calls)}"
+
+    def test_all_empty_returns_empty(self, monkeypatch):
+        """重试全空,最终返回 [](不抛)。"""
+        import subprocess
+        import time
+        monkeypatch.setattr(subprocess, "run",
+                            lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "[]", "stderr": ""})())
+        monkeypatch.setattr(time, "sleep", lambda s: None)
+        assert data_pipeline.fetch_dividend_single("sh600036") == []
