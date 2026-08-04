@@ -51,6 +51,14 @@ def load_holdings() -> dict[str, dict]:
     return {h["code"]: h for h in raw.get("holdings", [])}
 
 
+def load_exit_log() -> list[dict]:
+    """读取出场记录(exit_log,冷却期派生用)。"""
+    if not HOLDINGS_PATH.exists():
+        return []
+    raw = load_json(HOLDINGS_PATH)
+    return raw.get("exit_log", [])
+
+
 def append_tracking_log(signals: list, health: dict[str, HealthCheck]):
     """追加信号跟踪日志。"""
     entry = {
@@ -90,6 +98,7 @@ def run_daily_scan(send_email: bool = False):
 
     # 1b. 持仓中有但不在池中的 → 加入扫描（标记为池外）
     holdings = load_holdings()
+    exit_log = load_exit_log()
     grandfathered = set(holdings.keys()) - pool_code_set
     scan_codes = scan_codes + sorted(grandfathered)
     if grandfathered:
@@ -121,16 +130,13 @@ def run_daily_scan(send_email: bool = False):
     else:
         print("  全部通过")
 
-    # 4. 加载上次出场日期（冷却期用）
+    # 4. 冷却期:从 exit_log 派生上次出场日期(替代 daily_signals.json)
     last_signal_date: dict[str, str] = {}
-    if SIGNALS_PATH.exists():
-        old_signals = load_json(SIGNALS_PATH)
-        for sig in old_signals:
-            if sig.get("type") == "exit":
-                code = sig["code"]
-                date = sig.get("date", "")
-                if code not in last_signal_date or date > last_signal_date[code]:
-                    last_signal_date[code] = date
+    for e in exit_log:
+        code = e.get("code", "")
+        date = e.get("exit_date", "")
+        if code and date and (code not in last_signal_date or date > last_signal_date[code]):
+            last_signal_date[code] = date
 
     # 4b. 利率联动阈值
     risk_free_rate = fetch_risk_free_rate()
@@ -289,6 +295,29 @@ def run_daily_scan(send_email: bool = False):
     ]
     save_json(SIGNALS_PATH, signals_json)
     append_tracking_log(signals, health)
+
+    # 自动维护持仓:体检通过的信号触发后更新 holdings.json(用户已确认自动执行语义)
+    # warned_signals(体检拦截)不应用——拦截即不交易
+    from src.holdings import apply_signals_to_holdings
+    today_date = datetime.now().strftime("%Y-%m-%d")
+    new_holdings_list, new_exit_log = apply_signals_to_holdings(
+        clean_signals, list(holdings.values()), exit_log, today_date)
+
+    if clean_signals:
+        print(f"\n📦 持仓自动更新:")
+        for s in clean_signals:
+            if s.type == "entry":
+                print(f"  + 加仓 {s.name}({s.code}) @{s.price:.2f}")
+            elif s.type == "exit":
+                print(f"  - 清仓 {s.name}({s.code}) @{s.price:.2f}")
+            elif s.type == "exit_half":
+                print(f"  ~ 半卖 {s.name}({s.code}) @{s.price:.2f}")
+
+    save_json(HOLDINGS_PATH, {
+        "holdings": new_holdings_list,
+        "exit_log": new_exit_log,
+        "note": "自动维护。halved=true 表示已半卖锁利;exit_log 供冷却期派生",
+    })
 
     # 7. 输出报告
     print(f"\n{'='*60}")
