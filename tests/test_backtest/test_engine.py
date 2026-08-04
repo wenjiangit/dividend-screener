@@ -147,3 +147,45 @@ class TestMetrics:
         result = engine.run(bars, signals)
         # 买入手续费导致 < 0.01% 的微小回撤，可忽略
         assert result.max_drawdown_pct < 0.01
+
+
+class TestSlippage:
+    """滑点参数:买卖成交价偏离报价。"""
+
+    def test_slippage_zero_unchanged(self):
+        """滑点=0 时,买入成交价=报价(行为不变)。"""
+        bars = {"sh600036": [make_bar("2023-01-03", 10.0), make_bar("2023-01-04", 10.0)]}
+        signals = [make_signal("2023-01-03", "sh600036", "entry")]
+        engine = BacktestEngine(initial_capital=100000, slippage_rate=0.0)
+        result = engine.run(bars, signals)
+        assert result.trades[0].price == 10.0
+
+    def test_slippage_raises_buy_price(self):
+        """滑点>0 时,买入成交价 > 报价(成本增加)。"""
+        bars = {"sh600036": [make_bar("2023-01-03", 10.0), make_bar("2023-01-04", 10.0)]}
+        signals = [make_signal("2023-01-03", "sh600036", "entry")]
+        engine = BacktestEngine(initial_capital=100000, slippage_rate=0.01)
+        result = engine.run(bars, signals)
+        assert result.trades[0].price == pytest.approx(10.1)  # 10 * 1.01
+
+    def test_slippage_lowers_sell_price(self):
+        """滑点>0 时,卖出成交价 < 报价(收入减少)。"""
+        bars = {"sh600036": [
+            make_bar("2023-01-03", 10.0), make_bar("2023-01-04", 10.0), make_bar("2023-01-05", 10.0)
+        ]}
+        signals = [
+            make_signal("2023-01-03", "sh600036", "entry"),
+            make_signal("2023-01-05", "sh600036", "exit"),
+        ]
+        engine = BacktestEngine(initial_capital=100000, slippage_rate=0.01)
+        result = engine.run(bars, signals)
+        sell = [t for t in result.trades if t.action == "sell"][0]
+        assert sell.price == pytest.approx(9.9)  # 10 * 0.99
+
+    def test_slippage_reduces_final_value(self):
+        """滑点>0 时,最终价值低于无滑点(双向成本增加)。"""
+        bars = {"sh600036": [make_bar("2023-01-03", 10.0), make_bar("2023-01-04", 11.0)]}
+        signals = [make_signal("2023-01-03", "sh600036", "entry")]
+        no_slip = BacktestEngine(initial_capital=100000, slippage_rate=0.0).run(bars, signals)
+        with_slip = BacktestEngine(initial_capital=100000, slippage_rate=0.02).run(bars, signals)
+        assert with_slip.final_value < no_slip.final_value

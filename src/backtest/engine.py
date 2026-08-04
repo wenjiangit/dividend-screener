@@ -54,9 +54,11 @@ class BacktestResult:
 class BacktestEngine:
     """回测引擎：模拟信号驱动的交易。"""
 
-    def __init__(self, initial_capital: float = 1_000_000, max_positions: int = MAX_POSITIONS):
+    def __init__(self, initial_capital: float = 1_000_000, max_positions: int = MAX_POSITIONS,
+                 slippage_rate: float = 0.0):
         self.initial_capital = initial_capital
         self.max_positions = max_positions
+        self.slippage_rate = slippage_rate
 
     def run(
         self,
@@ -114,37 +116,40 @@ class BacktestEngine:
                 if sig.type == "entry" and sig.code not in positions:
                     if len(positions) >= self.max_positions:
                         continue
-                    # 等权买入
+                    # 等权买入（含滑点：成交价 = 报价 × (1+滑点)）
+                    buy_price = bar.price * (1 + self.slippage_rate)
                     buy_amount = self.initial_capital / self.max_positions
                     if cash < buy_amount:
                         buy_amount = cash
-                    shares = int(buy_amount / bar.price)
+                    shares = int(buy_amount / buy_price)
                     if shares <= 0:
                         continue
-                    cost = shares * bar.price * COMMISSION_RATE
-                    cash -= shares * bar.price + cost
+                    cost = shares * buy_price * COMMISSION_RATE
+                    cash -= shares * buy_price + cost
                     positions[sig.code] = shares
-                    trades.append(Trade(date, sig.code, "buy", bar.price, shares, cost))
+                    trades.append(Trade(date, sig.code, "buy", buy_price, shares, cost))
 
                 elif sig.type == "exit" and sig.code in positions:
                     shares = positions.pop(sig.code)
-                    proceeds = shares * bar.price
+                    sell_price = bar.price * (1 - self.slippage_rate)
+                    proceeds = shares * sell_price
                     cost = proceeds * (COMMISSION_RATE + STAMP_DUTY_RATE)
                     cash += proceeds - cost
-                    trades.append(Trade(date, sig.code, "sell", bar.price, shares, cost))
+                    trades.append(Trade(date, sig.code, "sell", sell_price, shares, cost))
 
                 elif sig.type == "exit_half" and sig.code in positions:
                     current_shares = positions[sig.code]
                     sell_shares = current_shares // 2
+                    sell_price = bar.price * (1 - self.slippage_rate)
                     if sell_shares <= 0:
                         sell_shares = current_shares
                         positions.pop(sig.code)
                     else:
                         positions[sig.code] = current_shares - sell_shares
-                    proceeds = sell_shares * bar.price
+                    proceeds = sell_shares * sell_price
                     cost = proceeds * (COMMISSION_RATE + STAMP_DUTY_RATE)
                     cash += proceeds - cost
-                    trades.append(Trade(date, sig.code, "sell_half", bar.price, sell_shares, cost))
+                    trades.append(Trade(date, sig.code, "sell_half", sell_price, sell_shares, cost))
 
             # 3. 计算组合价值
             portfolio_value = cash

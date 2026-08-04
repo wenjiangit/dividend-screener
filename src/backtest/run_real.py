@@ -132,7 +132,7 @@ def load_pool(pool_path: str | None = None) -> set[str] | None:
     return pool_codes
 
 
-def run_backtest(pool_path: str | None = None):
+def run_backtest(pool_path: str | None = None, *, slippage_rate: float = 0.0, strict: bool = False):
     print("加载数据...")
     STOCKS = discover_stocks()
     pool_codes = load_pool(pool_path)
@@ -236,7 +236,7 @@ def run_backtest(pool_path: str | None = None):
     print(f"\n数据加载完成: {len(all_bars)} 只股票, {len(all_signals)} 个信号")
 
     print("\n运行策略回测...")
-    engine = BacktestEngine(initial_capital=INITIAL_CAPITAL)
+    engine = BacktestEngine(initial_capital=INITIAL_CAPITAL, slippage_rate=slippage_rate)
     strategy_result = engine.run(all_bars, all_signals)
 
     # 沪深300基准
@@ -244,8 +244,19 @@ def run_backtest(pool_path: str | None = None):
     csi300_bars = load_csi300_kline()
     csi300_result = run_csi300_benchmark(csi300_bars, initial_capital=INITIAL_CAPITAL)
 
+    # 偏差假设声明(成绩可信边界)
+    rate_desc = f"{risk_free_rate:.2%}" if risk_free_rate is not None else "默认阈值(无利率数据)"
+    bias_notes = [
+        f"生存者/look-ahead 偏差:标的池用当前基本面筛选后回测历史"
+        f"{'（--strict 已标注,历史快照筛池未实现）' if strict else '（未启用 --strict）'}",
+        f"固定利率:回测全程用当前国债收益率 {rate_desc},未用历史利率序列",
+        f"滑点: {slippage_rate:.2%}（0=无滑点）",
+        "分红数据:已按评估日截断,DPS CAGR 无 look-ahead",
+    ]
+
     print("\n" + "=" * 60)
-    report = format_report(strategy_result, csi300_result, benchmark_label="沪深300")
+    report = format_report(strategy_result, csi300_result, benchmark_label="沪深300",
+                           bias_notes=bias_notes)
     print(report)
 
     # 信号明细（最多 50 个）
@@ -270,4 +281,10 @@ def run_backtest(pool_path: str | None = None):
 
 
 if __name__ == "__main__":
-    run_backtest()
+    import argparse
+    p = argparse.ArgumentParser(description="真实数据回测（信号逻辑与实盘单一起源）")
+    p.add_argument("--pool", default=None, help="标的池文件路径（默认 data/screened_pool.json）")
+    p.add_argument("--slippage", type=float, default=0.0, help="滑点率，如 0.001=0.1%%")
+    p.add_argument("--strict", action="store_true", help="声明性标注 look-ahead 未缓解（历史快照筛池未实现）")
+    args = p.parse_args()
+    run_backtest(pool_path=args.pool, slippage_rate=args.slippage, strict=args.strict)
