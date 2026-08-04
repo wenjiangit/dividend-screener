@@ -12,6 +12,8 @@ from pathlib import Path
 from src.backtest.engine import BacktestEngine, DailyBar, BacktestSignal
 from src.backtest.benchmark import run_benchmark, run_csi300_benchmark
 from src.backtest.report import format_report
+from src.percentile_signal import compute_signal_states
+from src.data_pipeline import fetch_risk_free_rate
 
 # ── 配置 ──
 DATA_DIR = Path(__file__).parent.parent.parent / "data" / "backtest"
@@ -38,15 +40,9 @@ STOCK_NAMES = {
     "sz000001": "平安银行", "sh600887": "伊利股份",
 }
 
-# ── 第 5 轮策略阈值（分位数 + 绝对股息率 + 两级出场）──
-ENTRY_PERCENTILE = 80         # 股息率 ≥ 80 分位 → 买入
-EXIT_PERCENTILE = 20          # 股息率 < 20 分位 → 卖一半
-ENTRY_YIELD_MIN = 0.035       # 入场绝对底线：股息率 ≥ 3.5%
-EXIT_YIELD_MAX = 0.025        # 出场绝对底线：股息率 < 2.5% → 全卖
+# ── 回测参数（信号阈值已统一到 src.percentile_signal，此处仅保留回测专用参数）──
 PERCENTILE_WINDOW = 750       # 分位数窗口（约 3 年交易日）
 MIN_DATA_DAYS = 60            # 至少 60 天数据才生成信号
-MIN_HOLDING_DAYS = 20         # 最小持仓期
-EXIT_COOLDOWN_DAYS = 10       # 退出后冷却期
 
 
 def discover_stocks() -> dict[str, str]:
@@ -136,7 +132,7 @@ def load_pool(pool_path: str | None = None) -> set[str] | None:
     return pool_codes
 
 
-def run_backtest(pool_path: str | None = None):
+def run_backtest(pool_path: str | None = None, *, slippage_rate: float = 0.0, strict: bool = False):
     print("加载数据...")
     STOCKS = discover_stocks()
     pool_codes = load_pool(pool_path)
@@ -145,6 +141,9 @@ def run_backtest(pool_path: str | None = None):
         print(f"  发现 {len(STOCKS)} 只股票（已按标的池过滤，池中 {len(pool_codes)} 只）")
     else:
         print(f"  发现 {len(STOCKS)} 只股票（无标的池限制）")
+    # 利率联动阈值（回测用当前缓存值；历史利率序列留范围外，由 T004 声明为偏差源）
+    risk_free_rate = fetch_risk_free_rate()
+
     all_bars: dict[str, list[DailyBar]] = {}
     all_signals: list[BacktestSignal] = []
     stock_indicators: dict[str, dict] = {}
@@ -167,10 +166,11 @@ def run_backtest(pool_path: str | None = None):
 
         bars = []
         indicators = {}
+        # per-code 回测状态，映射到 compute_signal_states 的 holdings / last_signal_date
         holding = False
         halved = False
-        entry_day_idx = -1
-        exit_day_idx = -1
+        buy_date_str = ""
+        last_exit_str = ""
 
         for i, date in enumerate(dates):
             price = prices[i]
@@ -178,7 +178,7 @@ def run_backtest(pool_path: str | None = None):
             bars.append(DailyBar(date=date, price=price, dividend=div_amount))
 
             dyield = daily_yields[i]
-            # 计算分位数（用过去最多 PERCENTILE_WINDOW 天的收益率）
+            # 分位数（截至该日，不含未来）
             window_start = max(0, i - PERCENTILE_WINDOW)
             window_yields = daily_yields[window_start:i + 1]
             percentile = calc_percentile(window_yields, dyield)
@@ -187,29 +187,47 @@ def run_backtest(pool_path: str | None = None):
                 "dyield": dyield, "percentile": percentile, "price": price,
             }
 
-            # 生成信号（需要足够的历史数据）
+            # 生成信号：复用 compute_signal_states（与实盘单一起源）
+            # 含 DPS 增长保护、利率联动、冷却期、两级出场
             if i >= MIN_DATA_DAYS and dyield > 0:
-                days_since_entry = i - entry_day_idx if entry_day_idx >= 0 else 999
-                days_since_exit = i - exit_day_idx if exit_day_idx >= 0 else 999
+                # dividends 截断到评估日前，防 DPS CAGR 用未来分红（look-ahead）
+                date_compact = date.replace("-", "")
+                dividends_known = [
+                    d for d in dividends
+                    if d.get("exDiviDate", "") <= date_compact
+                ]
 
-                # 入场：分位数 >= 80 + 绝对股息率 ≥ 3.5% + 冷却期已过
-                if not holding and days_since_exit >= EXIT_COOLDOWN_DAYS:
-                    if percentile >= ENTRY_PERCENTILE and dyield >= ENTRY_YIELD_MIN:
-                        all_signals.append(BacktestSignal(date, code, "entry"))
+                stock_input = {
+                    "code": code, "name": name,
+                    "yield_history": window_yields,
+                    "current_yield": dyield,
+                    "current_price": price,
+                    "dividends": dividends_known,
+                }
+                holdings_input = {
+                    code: {"code": code, "name": name,
+                           "buy_date": buy_date_str, "halved": halved},
+                } if holding else {}
+                last_signal_input = {code: last_exit_str} if last_exit_str else {}
+
+                states = compute_signal_states(
+                    [stock_input], holdings_input, last_signal_input,
+                    risk_free_rate=risk_free_rate, evaluation_date=date,
+                )
+                state = states[0] if states else None
+
+                if state and state.type:
+                    all_signals.append(BacktestSignal(date, code, state.type))
+                    if state.type == "entry":
                         holding = True
-                        entry_day_idx = i
-
-                # 出场（两级）：一级卖一半，二级全卖
-                elif holding and days_since_entry >= MIN_HOLDING_DAYS:
-                    # 二级：股息率跌破绝对底线 → 全卖
-                    if dyield < EXIT_YIELD_MAX:
-                        all_signals.append(BacktestSignal(date, code, "exit"))
+                        halved = False
+                        buy_date_str = date
+                    elif state.type == "exit":
                         holding = False
                         halved = False
-                        exit_day_idx = i
-                    # 一级：分位走低但股息率还行 → 卖一半锁利
-                    elif not halved and percentile < EXIT_PERCENTILE:
-                        all_signals.append(BacktestSignal(date, code, "exit_half"))
+                        buy_date_str = ""
+                        last_exit_str = date
+                    elif state.type == "exit_half":
                         halved = True
 
         all_bars[code] = bars
@@ -218,7 +236,7 @@ def run_backtest(pool_path: str | None = None):
     print(f"\n数据加载完成: {len(all_bars)} 只股票, {len(all_signals)} 个信号")
 
     print("\n运行策略回测...")
-    engine = BacktestEngine(initial_capital=INITIAL_CAPITAL)
+    engine = BacktestEngine(initial_capital=INITIAL_CAPITAL, slippage_rate=slippage_rate)
     strategy_result = engine.run(all_bars, all_signals)
 
     # 沪深300基准
@@ -226,8 +244,19 @@ def run_backtest(pool_path: str | None = None):
     csi300_bars = load_csi300_kline()
     csi300_result = run_csi300_benchmark(csi300_bars, initial_capital=INITIAL_CAPITAL)
 
+    # 偏差假设声明(成绩可信边界)
+    rate_desc = f"{risk_free_rate:.2%}" if risk_free_rate is not None else "默认阈值(无利率数据)"
+    bias_notes = [
+        f"生存者/look-ahead 偏差:标的池用当前基本面筛选后回测历史"
+        f"{'（--strict 已标注,历史快照筛池未实现）' if strict else '（未启用 --strict）'}",
+        f"固定利率:回测全程用当前国债收益率 {rate_desc},未用历史利率序列",
+        f"滑点: {slippage_rate:.2%}（0=无滑点）",
+        "分红数据:已按评估日截断,DPS CAGR 无 look-ahead",
+    ]
+
     print("\n" + "=" * 60)
-    report = format_report(strategy_result, csi300_result, benchmark_label="沪深300")
+    report = format_report(strategy_result, csi300_result, benchmark_label="沪深300",
+                           bias_notes=bias_notes)
     print(report)
 
     # 信号明细（最多 50 个）
@@ -252,4 +281,10 @@ def run_backtest(pool_path: str | None = None):
 
 
 if __name__ == "__main__":
-    run_backtest()
+    import argparse
+    p = argparse.ArgumentParser(description="真实数据回测（信号逻辑与实盘单一起源）")
+    p.add_argument("--pool", default=None, help="标的池文件路径（默认 data/screened_pool.json）")
+    p.add_argument("--slippage", type=float, default=0.0, help="滑点率，如 0.001=0.1%%")
+    p.add_argument("--strict", action="store_true", help="声明性标注 look-ahead 未缓解（历史快照筛池未实现）")
+    args = p.parse_args()
+    run_backtest(pool_path=args.pool, slippage_rate=args.slippage, strict=args.strict)

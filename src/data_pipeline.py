@@ -5,6 +5,7 @@
 支持批量查询以减少 CLI 调用次数。
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -16,8 +17,8 @@ from typing import Callable, Optional
 from src.screener import StockData
 
 # ── 路径配置 ──
-NODE_BIN = "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node"
-WESTOCK_SCRIPT = "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js"
+NODE_BIN = os.environ.get("WESTOCK_NODE_BIN", "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node")
+WESTOCK_SCRIPT = os.environ.get("WESTOCK_SCRIPT", "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js")
 
 
 class PipelineError(Exception):
@@ -126,8 +127,19 @@ def fetch_batch_finance(codes: list[str], finance_type: str, num: int = 1) -> di
 
 
 def fetch_dividend_single(code: str, years: int = 10) -> list[dict]:
-    """获取单只股票分红历史（batch 模式下 sections 无 code 标识，不可靠）。"""
-    raw = _run_westock(f"dividend list {code} --years {years} --all")
+    """获取单只股票分红历史（batch 模式下 sections 无 code 标识，不可靠）。
+
+    空分红视为拉取失败(红利股池应有分红),触发 _run_westock 重试(应对并发限流)。
+    重试仍空则返回 [](由调用方决定告警)。
+    """
+    try:
+        raw = _run_westock(
+            f"dividend list {code} --years {years} --all",
+            retries=2,
+            validator=lambda r: isinstance(r, list) and bool(r),
+        )
+    except PipelineError:
+        return []
     if isinstance(raw, list):
         return raw
     return []
@@ -381,36 +393,92 @@ def fetch_and_screen(codes: list[str]) -> list[StockData]:
 
 # ── 无风险利率 ──
 
+def fetch_risk_free_rate_live() -> float | None:
+    """从 westock 实时拉十年期国债收益率。
+
+    调 `macro indicator yield_curve`,取最新条 YTM_YIELD_10Y(转小数)。
+    失败返回 None(不抛)。
+    """
+    try:
+        raw = _run_westock(
+            "macro indicator yield_curve --raw",
+            retries=1,
+            validator=lambda r: isinstance(r, list) and bool(r),
+        )
+    except PipelineError:
+        return None
+    if not isinstance(raw, list) or not raw:
+        return None
+    yield_10y = raw[0].get("YTM_YIELD_10Y")
+    if yield_10y is None:
+        return None
+    try:
+        return float(yield_10y) / 100
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_risk_free_rate(
     rate_file: Path | None = None,
     max_age_days: int = 7,
 ) -> float | None:
-    """获取十年期国债收益率（无风险利率）。
+    """获取十年期国债收益率(无风险利率)。
 
-    从本地缓存文件读取，超过 max_age_days 天则返回 None（回退默认阈值）。
-    文件格式: {"rate": 0.01705, "updated": "2026-08-03", ...}
+    缓存有效则返回;过期/缺失时自动调 fetch_risk_free_rate_live 刷新并写回;
+    刷新失败则告警 + 回退(缓存或 None,不再静默)。
+    文件格式: {"rate": 0.01705, "updated": "2026-08-03", "source": "...", ...}
     """
+    import os
+
     if rate_file is None:
         rate_file = Path(__file__).parent.parent / "data" / "risk_free_rate.json"
 
-    if not rate_file.exists():
-        return None
+    # 读缓存
+    cached_rate: float | None = None
+    is_expired = True
+    if rate_file.exists():
+        try:
+            data = json.loads(rate_file.read_text(encoding="utf-8"))
+            rate = data.get("rate")
+            updated_str = data.get("updated", "")
+            if rate is not None:
+                cached_rate = float(rate)
+                is_expired = False
+                if updated_str:
+                    updated = datetime.strptime(updated_str, "%Y-%m-%d")
+                    if (datetime.now() - updated).days > max_age_days:
+                        is_expired = True
+        except (json.JSONDecodeError, ValueError, OSError):
+            pass
 
-    try:
-        data = json.loads(rate_file.read_text(encoding="utf-8"))
-        rate = data.get("rate")
-        if rate is None:
-            return None
+    # 缓存有效 → 直接返回
+    if not is_expired and cached_rate is not None:
+        return cached_rate
 
-        updated_str = data.get("updated", "")
-        if updated_str:
-            updated = datetime.strptime(updated_str, "%Y-%m-%d")
-            if (datetime.now() - updated).days > max_age_days:
-                return None  # 数据过期，回退默认阈值
+    # 缓存缺失/过期 → 自动刷新
+    live_rate = fetch_risk_free_rate_live()
+    if live_rate is not None:
+        try:
+            os.makedirs(str(rate_file.parent), exist_ok=True)
+            rate_file.write_text(json.dumps({
+                "rate": live_rate,
+                "source": "westock-yield_curve",
+                "updated": datetime.now().strftime("%Y-%m-%d"),
+                "note": "10年期国债收益率,自动刷新",
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(f"  利率已自动刷新: 10年国债 {live_rate:.2%}", file=sys.stderr)
+            return live_rate
+        except OSError:
+            return live_rate  # 写回失败也返回 live 值
 
-        return float(rate)
-    except (json.JSONDecodeError, ValueError, OSError):
-        return None
+    # 刷新失败 → 告警 + 回退(替代静默)
+    if cached_rate is not None:
+        print(f"  ⚠️ 利率刷新失败,使用过期缓存 {cached_rate:.2%}(利率联动可能不准)",
+              file=sys.stderr)
+        return cached_rate
+    print("  ⚠️ 利率数据不可用,回退默认阈值 3.5%/2.5%(利率联动失效)",
+          file=sys.stderr)
+    return None
 
 
 # ── K 线缓存 ──

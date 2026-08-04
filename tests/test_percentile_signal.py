@@ -474,3 +474,99 @@ class TestSignalWithRateLinkedThresholds:
 
         signals = generate_percentile_signals([stock], {}, risk_free_rate=0.030)
         assert signals == [], "分位不够，即使股息率超过利率联动阈值也不应入场"
+
+
+# ═══════════════════════════════════════════════════════════════
+# T002: evaluation_date 历史回放 — 冷却期/持仓天数以评估日为基准
+# ═══════════════════════════════════════════════════════════════
+
+class TestEvaluationDateReplay:
+    """evaluation_date 参数:回测回放时,冷却期与持仓天数以评估日而非当前日为基准。
+
+    注:trailing 12M 分红窗口由调用方在构建 stocks_data 时按评估日确定
+    （compute_signal_states 消费已构建的 yield_history），故此处不直接测试。
+    """
+
+    EVAL_DATE = "2024-06-15"
+
+    def _date_before(self, days: int) -> str:
+        """评估日 N 天前的日期字符串。"""
+        d = datetime.strptime(self.EVAL_DATE, "%Y-%m-%d") - timedelta(days=days)
+        return d.strftime("%Y-%m-%d")
+
+    def test_cooldown_blocks_entry_within_10_days(self):
+        """上次出场距评估日 5 天 < 10 → 冷却期未过,不入场。"""
+        stock = _make_stock("sh600036", "招商银行", 0.052, 40.0, target_pct=85)
+        last_exit = {"sh600036": self._date_before(5)}
+        signals = generate_percentile_signals(
+            [stock], {}, last_exit, evaluation_date=self.EVAL_DATE,
+        )
+        assert signals == [], f"冷却期5天<10,不应入场: {signals}"
+
+    def test_cooldown_allows_entry_after_10_days(self):
+        """上次出场距评估日 15 天 ≥ 10 → 冷却期过,入场。"""
+        stock = _make_stock("sh600036", "招商银行", 0.052, 40.0, target_pct=85)
+        last_exit = {"sh600036": self._date_before(15)}
+        signals = generate_percentile_signals(
+            [stock], {}, last_exit, evaluation_date=self.EVAL_DATE,
+        )
+        assert len(signals) == 1 and signals[0].type == "entry"
+
+    def test_cooldown_uses_eval_date_not_now(self):
+        """同一 last_exit,评估日不同 → 冷却判定不同(证明用评估日而非 now)。"""
+        stock = _make_stock("sh600036", "招商银行", 0.052, 40.0, target_pct=85)
+        last_exit = {"sh600036": "2024-06-10"}  # 距 06-15 为 5 天,距 06-30 为 20 天
+        sig_cooldown = generate_percentile_signals(
+            [stock], {}, last_exit, evaluation_date="2024-06-15",
+        )
+        sig_ok = generate_percentile_signals(
+            [stock], {}, last_exit, evaluation_date="2024-06-30",
+        )
+        assert sig_cooldown == [], "评估日06-15时冷却中(5天<10),不应入场"
+        assert len(sig_ok) == 1 and sig_ok[0].type == "entry", "评估日06-30时冷却过(20天),应入场"
+
+    def test_holding_days_block_exit_before_20_days(self):
+        """持仓距评估日 5 天 < 20 → 不出场。"""
+        stock = _make_stock("sh600036", "招商银行", 0.020, 80.0)  # 2% 触发清仓
+        holdings = _make_holdings([
+            ("sh600036", "招商银行", 50.0, self._date_before(5), False),
+        ])
+        signals = generate_percentile_signals(
+            [stock], holdings, evaluation_date=self.EVAL_DATE,
+        )
+        assert signals == [], f"持仓5天<20,不应出场: {signals}"
+
+    def test_holding_days_allows_exit_after_20_days(self):
+        """持仓距评估日 25 天 ≥ 20 → 可出场。"""
+        stock = _make_stock("sh600036", "招商银行", 0.020, 80.0)
+        holdings = _make_holdings([
+            ("sh600036", "招商银行", 50.0, self._date_before(25), False),
+        ])
+        signals = generate_percentile_signals(
+            [stock], holdings, evaluation_date=self.EVAL_DATE,
+        )
+        exit_sigs = [s for s in signals if s.type == "exit"]
+        assert len(exit_sigs) == 1
+
+    def test_holding_days_uses_eval_date_not_now(self):
+        """同一 buy_date,评估日不同 → 持仓天数判定不同。"""
+        stock = _make_stock("sh600036", "招商银行", 0.020, 80.0)
+        holdings = _make_holdings([
+            ("sh600036", "招商银行", 50.0, "2024-06-01", False),
+        ])
+        sig_block = generate_percentile_signals(
+            [stock], holdings, evaluation_date="2024-06-10",
+        )
+        sig_exit = generate_percentile_signals(
+            [stock], holdings, evaluation_date="2024-07-01",
+        )
+        assert sig_block == [], "评估日06-10时持仓9天<20,不应出场"
+        assert any(s.type == "exit" for s in sig_exit), "评估日07-01时持仓30天≥20,应清仓"
+
+    def test_evaluation_date_none_equivalent_to_now(self):
+        """evaluation_date=None 时,行为与不传一致(实盘回归)。"""
+        stock = _make_stock("sh600036", "招商银行", 0.052, 40.0, target_pct=85)
+        s1 = generate_percentile_signals([stock], {})
+        s2 = generate_percentile_signals([stock], {}, evaluation_date=None)
+        assert len(s1) == len(s2)
+        assert all(a.type == b.type for a, b in zip(s1, s2))

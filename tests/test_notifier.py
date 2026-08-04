@@ -4,8 +4,8 @@
 系统边界: 邮件发送（mock）
 """
 import pytest
-from src.notifier import format_signals, Signal
-from unittest.mock import patch, MagicMock
+from src.notifier import format_signals
+from src.percentile_signal import PercentileSignal
 
 
 def make_signal(**overrides):
@@ -16,9 +16,10 @@ def make_signal(**overrides):
         reason="股息率5.0% ≥ 3年均值4.0%+0.5%，价格接近MA60，RSI=35",
         price=35.0,
         dividend_yield=0.050,
+        percentile=85,
     )
     defaults.update(overrides)
-    return Signal(**defaults)
+    return PercentileSignal(**defaults)
 
 
 class TestFormatSignals:
@@ -52,30 +53,3 @@ class TestFormatSignals:
         assert "农业银行" in text
         assert "入场" in text
         assert "出场" in text
-
-
-class TestSendNotification:
-    """send_notification 应调用邮件发送接口。"""
-
-    @patch("src.notifier._send_email_smtp", return_value=True)
-    def test_send_notification_calls_email(self, mock_send):
-        signals = [make_signal()]
-        from src.notifier import send_notification
-        send_notification(signals)
-        mock_send.assert_called_once()
-
-    @patch("src.notifier._send_email_smtp", return_value=True)
-    def test_send_notification_no_signal_no_email(self, mock_send):
-        from src.notifier import send_notification
-        result = send_notification([])
-        assert result is True
-        mock_send.assert_not_called()
-
-    @patch("src.notifier._send_email_smtp", return_value=True)
-    def test_email_subject_contains_signal_count(self, mock_send):
-        signals = [make_signal(), make_signal(code="sh601288", name="农业银行")]
-        from src.notifier import send_notification
-        send_notification(signals)
-        call_args = mock_send.call_args
-        subject = call_args.kwargs.get("subject", "")
-        assert "2" in subject

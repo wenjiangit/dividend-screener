@@ -5,8 +5,12 @@
 from src.backtest.engine import BacktestResult
 
 
-def format_report(strategy: BacktestResult, benchmark: BacktestResult, benchmark_label: str = "基准") -> str:
-    """生成策略 vs 基准的对比报告。"""
+def format_report(strategy: BacktestResult, benchmark: BacktestResult, benchmark_label: str = "基准",
+                  bias_notes: list[str] | None = None) -> str:
+    """生成策略 vs 基准的对比报告。
+
+    bias_notes: 偏差假设清单,显示在报告头部(供读者判断成绩可信边界)。
+    """
     # 判断胜负
     if strategy.total_return_pct > benchmark.total_return_pct:
         verdict = "跑赢"
@@ -19,6 +23,15 @@ def format_report(strategy: BacktestResult, benchmark: BacktestResult, benchmark
         "红利股策略回测报告",
         "=" * 50,
         "",
+    ]
+    if bias_notes:
+        lines.append("偏差假设声明（成绩可信边界）:")
+        for note in bias_notes:
+            lines.append(f"  - {note}")
+        lines.append("")
+        lines.append("-" * 50)
+        lines.append("")
+    lines += [
         f"{'指标':<16} {'策略':>12} {benchmark_label:>16} {'差值':>10}",
         "-" * 50,
         f"{'总收益率':<14} {strategy.total_return_pct:>11.2f}% {benchmark.total_return_pct:>15.2f}% {diff:>9.2f}%",

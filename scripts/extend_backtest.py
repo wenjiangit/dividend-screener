@@ -14,8 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 DATA_DIR = Path(__file__).parent.parent / "data" / "backtest"
-NODE_BIN = "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node"
-WESTOCK = "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js"
+NODE_BIN = os.environ.get("WESTOCK_NODE_BIN", "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node")
+WESTOCK = os.environ.get("WESTOCK_SCRIPT", "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js")
 
 START_DATE = "2018-01-01"
 END_DATE = "2026-07-31"
@@ -62,7 +62,7 @@ def main():
         print(f"[{i+1}/{len(codes)}] {code} 拉取K线 2018-01-01 ~ {END_DATE}...")
         raw = run_westock(f"kline {code} --period day --start {START_DATE} --end {END_DATE}")
         if isinstance(raw, list) and raw:
-            raw.reverse()
+            # 存 westock 原始降序(新在前);run_real.load_kline 会 reverse 成升序
             kline_path.write_text(json.dumps(raw, ensure_ascii=False), encoding="utf-8")
             fetched_kline += 1
             print(f"    ✓ {len(raw)} bars, {raw[0].get('date','')} ~ {raw[-1].get('date','')}")
@@ -81,7 +81,6 @@ def main():
     csi_path = DATA_DIR / "sh000300_kline.json"
     raw_csi = run_westock(f"kline sh000300 --period day --start {START_DATE} --end {END_DATE}")
     if isinstance(raw_csi, list) and raw_csi:
-        raw_csi.reverse()
         csi_path.write_text(json.dumps(raw_csi, ensure_ascii=False), encoding="utf-8")
         print(f"    ✓ {len(raw_csi)} bars")
 

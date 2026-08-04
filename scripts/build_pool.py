@@ -167,6 +167,14 @@ def main():
     print(f"\n🔢 多维评分排序（8维含DGR），取 Top 20（单行业 ≤ 4，行业组约束）...")
     ranked = rank(pool, top_n=20, industries=industries, max_per_industry=4,
                   dividends=div_data, group_constraints=GROUP_CONSTRAINTS)
+
+    # 未护城河评分提示(T013:外置后新进池股票需人工补评)
+    from src.ranker import _load_moat_scores
+    unscored = [r.name for r in ranked if r.code not in _load_moat_scores()]
+    if unscored:
+        print(f"\n⚠️  {len(unscored)} 只未护城河评分(默认弱护城河,建议补评 data/moat_scores.json):")
+        print(f"   {', '.join(unscored)}")
+
     print(f"\n{'排名':<4} {'股票':<12} {'行业':<10} {'得分':>5} {'股息率':>6} {'ROE':>6} {'DGR':>6}")
     print("-" * 60)
     for i, r in enumerate(ranked, 1):
