@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from src.signal_generator import Signal
+from src.percentile_signal import PercentileSignal
 
 # ── SMTP 配置 ──
 CONFIG_PATH = Path(__file__).parent.parent / "data" / "config.json"
@@ -85,7 +85,7 @@ def _send_email_smtp(subject: str, body: str) -> bool:
         return False
 
 
-def format_signals(signals: list[Signal]) -> str:
+def format_signals(signals: list[PercentileSignal]) -> str:
     """把信号列表格式化为可读的邮件正文。"""
     if not signals:
         return "今日暂无信号，标的池无变动。"
@@ -121,12 +121,3 @@ def format_signals(signals: list[Signal]) -> str:
     return "\n".join(lines)
 
 
-def send_notification(signals: list[Signal]) -> bool:
-    """格式化信号并发送邮件通知。无信号时不发送，返回是否发送成功。"""
-    if not signals:
-        print("  今日无信号，跳过邮件发送。")
-        return True
-
-    body = format_signals(signals)
-    subject = f"红利股信号：{len(signals)} 条提醒"
-    return _send_email_smtp(subject=subject, body=body)

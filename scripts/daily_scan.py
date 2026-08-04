@@ -25,7 +25,7 @@ from src.percentile_signal import (
     ENTRY_PERCENTILE,
     EXIT_PERCENTILE,
 )
-from src.notifier import format_signals, send_notification
+from src.notifier import format_signals
 
 DATA_DIR = Path(__file__).parent.parent / "data"
 POOL_PATH = DATA_DIR / "screened_pool.json"
@@ -284,13 +284,6 @@ def run_daily_scan(send_email: bool = False):
         else:
             warned_signals.append(sig)
 
-    from src.signal_generator import Signal
-    all_legacy = [
-        Signal(code=s.code, name=s.name, type=s.type, reason=s.reason,
-               price=s.price, dividend_yield=s.dividend_yield)
-        for s in signals
-    ]
-
     # 保存信号
     signals_json = [
         {"code": s.code, "name": s.name, "type": s.type, "reason": s.reason,
@@ -328,12 +321,7 @@ def run_daily_scan(send_email: bool = False):
     # 7. 输出报告
     print(f"\n{'='*60}")
     if clean_signals:
-        clean_legacy = [
-            Signal(code=s.code, name=s.name, type=s.type, reason=s.reason,
-                   price=s.price, dividend_yield=s.dividend_yield)
-            for s in clean_signals
-        ]
-        print(format_signals(clean_legacy))
+        print(format_signals(clean_signals))
     elif warned_signals:
         print("⚠️  有信号但体检未通过（已拦截）:")
         for s in warned_signals:
@@ -363,11 +351,7 @@ def run_daily_scan(send_email: bool = False):
                      "📋 纸面跟踪模式 — 以下信号仅供观察，非买入建议", ""]
 
             if clean_signals:
-                lines.append(format_signals([
-                    Signal(code=s.code, name=s.name, type=s.type, reason=s.reason,
-                           price=s.price, dividend_yield=s.dividend_yield)
-                    for s in clean_signals
-                ]))
+                lines.append(format_signals(clean_signals))
             else:
                 lines.append("今日无有效信号。")
 
