@@ -9,28 +9,26 @@ from src.percentile_signal import calc_dps_cagr
 
 
 # ── 护城河评分（1=弱, 2=中, 3=强）──
+# 外置到 data/moat_scores.json（强3/中2/弱1，未列出默认1）
 # 强: 品牌/成本/渠道/网络效应带来的持久竞争优势
 # 中: 牌照/区位优势，有壁垒但天花板可见
 # 弱: 周期性强、同质化竞争、或无定价权
-MOAT_SCORES: dict[str, int] = {
-    # 强护城河 (3)
-    "sh600519": 3,  # 贵州茅台 — 品牌垄断
-    "sh600036": 3,  # 招商银行 — 零售银行之王
-    "sh600660": 3,  # 福耀玻璃 — 全球汽车玻璃成本领先
-    "sh600887": 3,  # 伊利股份 — 液态奶渠道+品牌
-    "sh601318": 3,  # 中国平安 — 综合金融交叉销售
-    # 中等护城河 (2)
-    "sz000333": 2,  # 美的集团 — 白电双寡头
-    "sz000651": 2,  # 格力电器 — 空调技术壁垒
-    "sh600600": 2,  # 青岛啤酒 — 百年品牌
-    "sh600809": 2,  # 山西汾酒 — 清香型唯一龙头
-    "sh600377": 2,  # 宁沪高速 — 最繁忙路段
-    "sh600018": 2,  # 上港集团 — 全球第一大港
-    "sh601298": 2,  # 青岛港 — 山东唯一大港
-    "sh600585": 2,  # 海螺水泥 — T型战略成本优势
-    "sh601088": 2,  # 中国神华 — 煤电运一体化
-    # 弱护城河 (1) — 默认值，其余未列出均为 1
-}
+_MOAT_CACHE: dict | None = None
+
+
+def _load_moat_scores() -> dict:
+    """加载护城河评分(模块级缓存)。文件缺失返回空 dict,默认弱护城河。"""
+    global _MOAT_CACHE
+    if _MOAT_CACHE is not None:
+        return _MOAT_CACHE
+    import json
+    from pathlib import Path
+    moat_file = Path(__file__).parent.parent / "data" / "moat_scores.json"
+    try:
+        _MOAT_CACHE = json.loads(moat_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        _MOAT_CACHE = {}
+    return _MOAT_CACHE
 
 
 @dataclass
@@ -93,7 +91,7 @@ def _absolute_yield_score(dividend_yield: float) -> float:
 
 def _moat_score(code: str) -> float:
     """护城河得分（0-1）。默认弱护城河=0.33。"""
-    raw = MOAT_SCORES.get(code, 1)
+    raw = _load_moat_scores().get(code, {}).get("score", 1)
     return raw / 3.0  # 归一化到 0-1
 
 
