@@ -9,3 +9,6 @@ dashboard.html
 
 # 运行时日志
 data/signal_tracking.jsonl
+
+# 虚拟环境
+.venv/

@@ -161,6 +161,7 @@ def compute_signal_states(
     last_signal_date: dict[str, str] | None = None,
     *,
     risk_free_rate: float | None = None,
+    evaluation_date: str | None = None,
 ) -> list[PercentileSignal]:
     """计算所有股票的分位数信号状态（单一起源，供显示和信号生成共用）。
 
@@ -169,13 +170,17 @@ def compute_signal_states(
       - type 为 "" → 未触发信号，reason 含阻塞原因
 
     与 generate_percentile_signals 逻辑完全一致（含 DPS 增长保护）。
+
+    evaluation_date: 信号评估基准日（YYYY-MM-DD）。None 时用当前时刻
+      （实盘）；传入历史日期时，冷却期、持仓天数等以该日为基准（回测回放）。
+      trailing 12M 分红窗口由调用方在构建 stocks_data 时按评估日确定。
     """
     states: list[PercentileSignal] = []
     if last_signal_date is None:
         last_signal_date = {}
 
     entry_min, exit_max = get_thresholds(risk_free_rate)
-    today = datetime.now().strftime("%Y-%m-%d")
+    eval_dt = datetime.strptime(evaluation_date, "%Y-%m-%d") if evaluation_date else datetime.now()
 
     for sd in stocks_data:
         code = sd["code"]
@@ -197,7 +202,7 @@ def compute_signal_states(
             if last_exit_str:
                 try:
                     last_exit = datetime.strptime(last_exit_str, "%Y-%m-%d")
-                    cooldown_ok = (datetime.now() - last_exit).days >= 10
+                    cooldown_ok = (eval_dt - last_exit).days >= 10
                 except ValueError:
                     pass
 
@@ -233,7 +238,7 @@ def compute_signal_states(
             if buy_date_str:
                 try:
                     buy_date = datetime.strptime(buy_date_str, "%Y-%m-%d")
-                    days_held = (datetime.now() - buy_date).days
+                    days_held = (eval_dt - buy_date).days
                     min_hold_ok = days_held >= 20
                 except ValueError:
                     pass
@@ -301,11 +306,14 @@ def generate_percentile_signals(
     last_signal_date: dict[str, str] | None = None,
     *,
     risk_free_rate: float | None = None,
+    evaluation_date: str | None = None,
 ) -> list[PercentileSignal]:
     """生成分位数策略信号（仅返回触发信号的结果）。
 
     内部调用 compute_signal_states，过滤掉无信号的结果。
+    evaluation_date 透传给 compute_signal_states（回测回放用）。
     """
     return [s for s in compute_signal_states(
-        stocks_data, holdings, last_signal_date, risk_free_rate=risk_free_rate,
+        stocks_data, holdings, last_signal_date,
+        risk_free_rate=risk_free_rate, evaluation_date=evaluation_date,
     ) if s.type]
