@@ -14,8 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 DATA_DIR = Path(__file__).parent.parent / "data" / "backtest"
-NODE_BIN = "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node"
-WESTOCK = "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js"
+NODE_BIN = os.environ.get("WESTOCK_NODE_BIN", "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node")
+WESTOCK = os.environ.get("WESTOCK_SCRIPT", "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js")
 
 START_DATE = "2018-01-01"
 END_DATE = "2026-07-31"

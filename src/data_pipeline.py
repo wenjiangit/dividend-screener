@@ -5,6 +5,7 @@
 支持批量查询以减少 CLI 调用次数。
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -16,8 +17,8 @@ from typing import Callable, Optional
 from src.screener import StockData
 
 # ── 路径配置 ──
-NODE_BIN = "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node"
-WESTOCK_SCRIPT = "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js"
+NODE_BIN = os.environ.get("WESTOCK_NODE_BIN", "/Users/wenjian/.workbuddy/binaries/node/versions/22.22.2/bin/node")
+WESTOCK_SCRIPT = os.environ.get("WESTOCK_SCRIPT", "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/resources/builtin-skills/westock-data/scripts/index.js")
 
 
 class PipelineError(Exception):
