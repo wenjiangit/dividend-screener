@@ -59,7 +59,8 @@ def load_kline(code: str) -> list[dict]:
     path = DATA_DIR / f"{code}_kline.json"
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    data.reverse()
+    # 原始 kline 顺序不保证（个股正序、指数倒序），按日期升序排序，避免 look-ahead
+    data.sort(key=lambda b: b["date"])
     return data
 
 
@@ -105,7 +106,7 @@ def load_csi300_kline() -> list[DailyBar]:
         return []
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
-    data.reverse()
+    data.sort(key=lambda b: b["date"])
     return [DailyBar(date=bar["date"], price=bar["last"]) for bar in data]
 
 
