@@ -76,6 +76,7 @@ class BacktestEngine:
         total_dividends = 0.0
         peak_value = self.initial_capital
         max_drawdown = 0.0
+        last_price: dict[str, float] = {}  # code -> 最后已知价，停牌/缺 bar 日前向填充
 
         # 按日期索引信号
         signal_map: dict[str, list[BacktestSignal]] = {}
@@ -151,12 +152,13 @@ class BacktestEngine:
                     cash += proceeds - cost
                     trades.append(Trade(date, sig.code, "sell_half", sell_price, sell_shares, cost))
 
-            # 3. 计算组合价值
+            # 3. 计算组合价值（停牌/缺 bar 日用最后已知价前向填充，避免净值被低估）
             portfolio_value = cash
             for code, shares in positions.items():
                 bar = day_bars.get(code)
                 if bar:
-                    portfolio_value += shares * bar.price
+                    last_price[code] = bar.price
+                portfolio_value += shares * last_price.get(code, 0)
 
             # 4. 跟踪最大回撤
             if portfolio_value > peak_value:
